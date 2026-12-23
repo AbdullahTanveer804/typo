@@ -16,6 +16,7 @@ export interface TypewriterRig {
   triggerCarriageReturn: () => void;
   rollPlaten: (deltaRad: number) => void;
   setTypingModeLights: (active: boolean) => void;
+  setGuideTorchTheme: (colorHex: number, intensity: number) => void;
 }
 
 export function buildTypewriter(): TypewriterRig {
@@ -502,12 +503,35 @@ export function buildTypewriter(): TypewriterRig {
     platenMesh.rotation.x += deltaRad;
   };
 
+  let targetGuideIntensity = 1.85;
+  let typingLightsActive = false;
+
   const setTypingModeLights = (active: boolean) => {
+    typingLightsActive = active;
     gsap.to(guideTorchLight, {
-      intensity: active ? 1.85 : 0,
+      intensity: active ? targetGuideIntensity : 0,
       duration: 0.7,
       ease: 'power2.inOut',
     });
+  };
+
+  const setGuideTorchTheme = (colorHex: number, intensity: number) => {
+    targetGuideIntensity = intensity;
+    const c = new THREE.Color(colorHex);
+    gsap.to(guideTorchLight.color, {
+      r: c.r,
+      g: c.g,
+      b: c.b,
+      duration: 0.85,
+      ease: 'power2.inOut',
+    });
+    if (typingLightsActive) {
+      gsap.to(guideTorchLight, {
+        intensity,
+        duration: 0.85,
+        ease: 'power2.inOut',
+      });
+    }
   };
 
   return {
@@ -524,5 +548,6 @@ export function buildTypewriter(): TypewriterRig {
     triggerCarriageReturn,
     rollPlaten,
     setTypingModeLights,
+    setGuideTorchTheme,
   };
 }

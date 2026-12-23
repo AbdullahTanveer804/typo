@@ -4,20 +4,25 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bold,
   CheckSquare,
+  Download,
   Heading1,
   Heading2,
   Highlighter,
   ImagePlus,
   Italic,
+  Printer,
   Trash2,
   Underline,
   X,
 } from 'lucide-react';
 import type { TypewriterAudioEngine } from '@/lib/audio/typewriterAudio';
 import { uploadDocumentImage } from '@/lib/documents/image-utils';
+import { renderDocumentToCanvas } from '@/lib/documents/paper-canvas';
 import {
+  countWords,
   createBlockId,
   estimatePageCount,
+  formatArchivalDate,
   isDocumentEmpty,
   runsToPlainText,
   type ChecklistBlock,
@@ -27,6 +32,8 @@ import {
   type TextBlock,
   type TextRun,
 } from '@/lib/documents/schema';
+import type { StorageMode } from '@/lib/storage/types';
+import type { ThemeConfig } from '@/lib/themes/themeConfig';
 import type { PaperScreenRect } from '@/lib/three/active-paper';
 
 interface TypewriterEditorProps {
@@ -34,6 +41,8 @@ interface TypewriterEditorProps {
   fileNumber: number | null;
   paperRect: PaperScreenRect | null;
   saveStatus: 'idle' | 'saving' | 'saved' | 'error';
+  storageMode: StorageMode | null;
+  theme: ThemeConfig;
   audio: TypewriterAudioEngine;
   onContentChange: (content: DocumentContent) => void;
   onCloseRequest: () => void;
@@ -56,9 +65,7 @@ function runsToHtml(runs: TextRun[]): string {
     .map((r) => {
       if (!r.text) return '';
       let chunk = escapeHtml(r.text);
-      if (r.highlight) {
-        chunk = `<mark class="typo-highlight">${chunk}</mark>`;
-      }
+      if (r.highlight) chunk = `<mark class="typo-highlight">${chunk}</mark>`;
       if (r.underline) chunk = `<u>${chunk}</u>`;
       if (r.italic) chunk = `<em>${chunk}</em>`;
       if (r.bold) chunk = `<strong class="typo-bold">${chunk}</strong>`;
@@ -103,12 +110,8 @@ function parseDomToRuns(el: HTMLElement): TextRun[] {
     if (tag === 'b' || tag === 'strong' || elem.classList.contains('typo-bold')) {
       nextFmt.bold = true;
     }
-    if (tag === 'i' || tag === 'em') {
-      nextFmt.italic = true;
-    }
-    if (tag === 'u') {
-      nextFmt.underline = true;
-    }
+    if (tag === 'i' || tag === 'em') nextFmt.italic = true;
+    if (tag === 'u') nextFmt.underline = true;
     if (tag === 'mark' || elem.classList.contains('typo-highlight')) {
       nextFmt.highlight = true;
     }
@@ -151,6 +154,7 @@ function setCaretAtEdge(el: HTMLElement, atStart: boolean) {
 interface EditableBlockRowProps {
   block: TextBlock | ChecklistBlock;
   index: number;
+  theme: ThemeConfig;
   registerRef: (id: string, el: HTMLDivElement | null) => void;
   onSyncRuns: (id: string, runs: TextRun[]) => void;
   onFocusBlock: (id: string, el: HTMLDivElement) => void;
@@ -166,6 +170,7 @@ interface EditableBlockRowProps {
 function EditableBlockRow({
   block,
   index,
+  theme,
   registerRef,
   onSyncRuns,
   onFocusBlock,
@@ -192,36 +197,32 @@ function EditableBlockRow({
     const html = runsToHtml(block.runs);
     el.innerHTML = html;
     lastSerializedRef.current = html;
-    // Only hydrate on block mount
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const classByType =
     block.type === 'heading1'
-      ? 'font-display text-[26px] leading-[1.25] tracking-wide text-[#1a1510] border-b-2 border-[#1f1912]/55 pb-1 mb-2'
+      ? 'font-display text-[26px] leading-[1.25] tracking-wide border-b-2 pb-1 mb-2'
       : block.type === 'heading2'
-        ? 'font-display text-[20px] leading-[1.3] tracking-wide text-[#201912] mb-1.5'
-        : 'font-display text-[15.5px] leading-[1.72] text-[#1e1812]';
+        ? 'font-display text-[20px] leading-[1.3] tracking-wide mb-1.5'
+        : 'font-display text-[15.5px] leading-[1.72]';
 
   const isChecklist = block.type === 'checklist';
 
   return (
-    <div
-      className={`group relative flex items-start gap-2.5 ${
-        isChecklist ? 'py-0.5' : 'py-0.5'
-      }`}
-    >
+    <div className="group relative flex items-start gap-2.5 py-0.5">
       {isChecklist && (
         <button
           type="button"
           onClick={() => onToggleCheck(block.id)}
           aria-label={block.checked ? 'Mark item incomplete' : 'Mark item complete'}
           aria-pressed={block.checked}
-          className={`mt-1 flex h-[18px] w-[18px] shrink-0 items-center justify-center border-2 transition ${
-            block.checked
-              ? 'border-[#96241e] bg-[#96241e]/12 text-[#96241e]'
-              : 'border-[#2c2319]/80 bg-transparent hover:border-[#96241e]'
-          }`}
+          className="mt-1 flex h-[18px] w-[18px] shrink-0 items-center justify-center border-2 transition"
+          style={{
+            borderColor: block.checked ? theme.inkAccent : theme.inkColor,
+            backgroundColor: block.checked ? `${theme.inkAccent}1f` : 'transparent',
+            color: theme.inkAccent,
+          }}
         >
           {block.checked ? '✓' : ''}
         </button>
@@ -254,8 +255,13 @@ function EditableBlockRow({
         onKeyUp={onKeyUpBlock}
         onClick={(e) => onFocusBlock(block.id, e.currentTarget)}
         className={`typo-editable w-full flex-1 outline-none ${classByType} ${
-          isChecklist && block.checked ? 'text-[#5b4338] line-through decoration-[#96241e]/80 decoration-2' : ''
+          isChecklist && block.checked ? 'line-through decoration-2' : ''
         }`}
+        style={{
+          color: isChecklist && block.checked ? theme.inkMuted : theme.inkColor,
+          borderColor: block.type === 'heading1' ? theme.toolbarBorder : undefined,
+          textDecorationColor: isChecklist && block.checked ? theme.inkAccent : undefined,
+        }}
       />
     </div>
   );
@@ -266,6 +272,8 @@ export default function TypewriterEditor({
   fileNumber,
   paperRect,
   saveStatus,
+  storageMode,
+  theme,
   audio,
   onContentChange,
   onCloseRequest,
@@ -283,6 +291,7 @@ export default function TypewriterEditor({
     leftPct: 12,
   });
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [photoError, setPhotoError] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
 
@@ -295,6 +304,8 @@ export default function TypewriterEditor({
   const lastScrollTopRef = useRef(0);
 
   const totalPages = useMemo(() => estimatePageCount(content), [content]);
+  const wordCount = useMemo(() => countWords(content), [content]);
+  const todayStamp = useMemo(() => formatArchivalDate(), []);
 
   const updateContent = useCallback(
     (next: DocumentContent) => {
@@ -304,7 +315,6 @@ export default function TypewriterEditor({
     [onContentChange],
   );
 
-  // Focus first block on mount once paper settles
   useEffect(() => {
     const first = initialContent.blocks[0];
     if (!first || first.type === 'image') return;
@@ -316,7 +326,6 @@ export default function TypewriterEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Esc key folds & files (or returns empty sheet)
   useEffect(() => {
     const onEsc = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -348,7 +357,7 @@ export default function TypewriterEditor({
 
     const relTop = Math.max(
       76,
-      Math.min(paperBox.height - 44, caretRect.bottom - paperBox.top + 4),
+      Math.min(paperBox.height - 46, caretRect.bottom - paperBox.top + 4),
     );
     const relX = (caretRect.left - paperBox.left) / paperBox.width;
     const clampedPct = Math.max(7, Math.min(92, relX * 100));
@@ -356,7 +365,6 @@ export default function TypewriterEditor({
     setCaretGuide({ top: relTop, leftPct: clampedPct });
     onCarriageColumn(Math.max(0, Math.min(1, (relX - 0.08) / 0.84)));
 
-    // Margin bell ding near ~85% width (once per line/block length milestone)
     const activeEl = blockRefs.current.get(activeBlockId);
     if (activeEl && relX >= 0.82) {
       const lineKey = `${activeBlockId}:${Math.round(caretRect.top / 20)}`;
@@ -495,11 +503,7 @@ export default function TypewriterEditor({
           runs: b.runs,
         };
       }
-      return {
-        id: b.id,
-        type: targetType,
-        runs: b.runs,
-      };
+      return { id: b.id, type: targetType, runs: b.runs };
     });
     updateContent({ ...content, blocks: updatedBlocks });
     window.requestAnimationFrame(() => {
@@ -518,13 +522,10 @@ export default function TypewriterEditor({
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0) return;
 
-    if (fmt === 'bold') {
-      document.execCommand('bold', false);
-    } else if (fmt === 'italic') {
-      document.execCommand('italic', false);
-    } else if (fmt === 'underline') {
-      document.execCommand('underline', false);
-    } else if (fmt === 'highlight') {
+    if (fmt === 'bold') document.execCommand('bold', false);
+    else if (fmt === 'italic') document.execCommand('italic', false);
+    else if (fmt === 'underline') document.execCommand('underline', false);
+    else if (fmt === 'highlight') {
       const range = sel.getRangeAt(0);
       if (!range.collapsed) {
         const parentMark =
@@ -532,8 +533,7 @@ export default function TypewriterEditor({
             ? range.commonAncestorContainer.closest('mark')
             : range.commonAncestorContainer.parentElement?.closest('mark');
         if (parentMark) {
-          const textNode = document.createTextNode(parentMark.textContent ?? '');
-          parentMark.replaceWith(textNode);
+          parentMark.replaceWith(document.createTextNode(parentMark.textContent ?? ''));
         } else {
           const mark = document.createElement('mark');
           mark.className = 'typo-highlight';
@@ -547,8 +547,7 @@ export default function TypewriterEditor({
       }
     }
 
-    const runs = parseDomToRuns(el);
-    handleSyncRuns(activeBlockId, runs);
+    handleSyncRuns(activeBlockId, parseDomToRuns(el));
     audio.playStampTick(true);
     updateGuideFromCaret();
   };
@@ -590,6 +589,28 @@ export default function TypewriterEditor({
     }
   };
 
+  const handleExportImage = async () => {
+    setExporting(true);
+    audio.unlock();
+    try {
+      const canvas = await renderDocumentToCanvas(content, { theme });
+      const dataUrl = canvas.toDataURL('image/png');
+      const a = document.createElement('a');
+      a.href = dataUrl;
+      const label = fileNumber ? `FILE-${String(fileNumber).padStart(3, '0')}` : 'DRAFT';
+      a.download = `TYPO-${label}-${theme.id}.png`;
+      a.click();
+      audio.playStampTick(true);
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handlePrint = () => {
+    audio.unlock();
+    window.print();
+  };
+
   const handleImageCaptionChange = (id: string, caption: string) => {
     updateContent({
       ...content,
@@ -604,7 +625,10 @@ export default function TypewriterEditor({
     const nextBlocks = content.blocks.filter((b) => b.id !== id);
     updateContent({
       ...content,
-      blocks: nextBlocks.length > 0 ? nextBlocks : [{ id: createBlockId(), type: 'paragraph', runs: [{ text: '' }] }],
+      blocks:
+        nextBlocks.length > 0
+          ? nextBlocks
+          : [{ id: createBlockId(), type: 'paragraph', runs: [{ text: '' }] }],
     });
   };
 
@@ -612,9 +636,7 @@ export default function TypewriterEditor({
     const st = e.currentTarget.scrollTop;
     const delta = st - lastScrollTopRef.current;
     lastScrollTopRef.current = st;
-    if (Math.abs(delta) > 0.5) {
-      onRollPlaten(delta * 0.015);
-    }
+    if (Math.abs(delta) > 0.5) onRollPlaten(delta * 0.015);
     const pageH = Math.max(1, e.currentTarget.clientHeight * 0.92);
     setCurrentPage(Math.max(1, Math.min(totalPages, Math.floor(st / pageH) + 1)));
     updateGuideFromCaret();
@@ -622,36 +644,68 @@ export default function TypewriterEditor({
 
   const activeBlock = content.blocks.find((b) => b.id === activeBlockId);
 
-  // Align cleanly over the 3D paper bounds while leaving room for the typewriter top & chrome rod
   const sheetStyle = useMemo(() => {
     const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
     const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
-    const targetW = Math.min(720, Math.max(320, paperRect ? Math.max(paperRect.width, vw * 0.56) : vw * 0.56));
+    const targetW = Math.min(
+      720,
+      Math.max(320, paperRect ? Math.max(paperRect.width, vw * 0.56) : vw * 0.56),
+    );
     const maxH = Math.max(360, vh - 148);
-    const targetH = Math.min(maxH, paperRect ? Math.max(paperRect.height, vh * 0.72) : vh * 0.72);
+    const targetH = Math.min(
+      maxH,
+      paperRect ? Math.max(paperRect.height, vh * 0.72) : vh * 0.72,
+    );
     return {
       width: `${Math.round(targetW)}px`,
       height: `${Math.round(targetH)}px`,
       top: `${Math.max(58, Math.round((vh - targetH) / 2 - 22))}px`,
-    };
-  }, [paperRect]);
+      background: `radial-gradient(ellipse at 50% 42%, ${theme.paperBgCenter} 0%, ${theme.paperBgMid} 68%, ${theme.paperBgEdge} 100%)`,
+      borderColor: theme.paperBorder,
+      '--typo-highlight-bg': theme.highlightBg,
+    } as React.CSSProperties;
+  }, [paperRect, theme]);
 
   const isEmpty = isDocumentEmpty(content);
+  const syncLabel =
+    saveStatus === 'saving'
+      ? 'Drafting…'
+      : saveStatus === 'saved'
+        ? storageMode === 'cloud'
+          ? 'Saved to Cloud'
+          : 'Saved Locally'
+        : saveStatus === 'error'
+          ? 'Sync Error'
+          : isEmpty
+            ? 'Blank Sheet'
+            : 'Drafting…';
 
   return (
-    <div className="pointer-events-none fixed inset-0 z-30 flex flex-col items-center">
+    <div className="typo-editor-root pointer-events-none fixed inset-0 z-30 flex flex-col items-center">
       {/* Top-left close / fold & file button */}
-      <div className="pointer-events-auto fixed left-4 top-4 z-40 flex items-center gap-2">
+      <div className="no-print pointer-events-auto fixed left-4 top-4 z-40 flex items-center gap-2">
         <button
           type="button"
           onClick={onCloseRequest}
           title={isEmpty ? 'Return blank sheet (Esc)' : 'Fold & file dispatch (Esc)'}
           aria-label={isEmpty ? 'Return blank sheet' : 'Fold and file dispatch'}
-          className="flex h-9 w-9 items-center justify-center border border-[#c89b3c]/50 bg-[#15110d]/85 text-[#f0dfb8] shadow-lg backdrop-blur-md transition hover:border-[#e6bf69] hover:bg-[#241c14]"
+          className="flex h-9 w-9 items-center justify-center border shadow-lg backdrop-blur-md transition hover:brightness-115"
+          style={{
+            backgroundColor: theme.hudBg,
+            borderColor: theme.hudBorder,
+            color: theme.hudText,
+          }}
         >
           <X className="h-4 w-4" />
         </button>
-        <span className="hidden border border-[#c89b3c]/25 bg-[#15110d]/72 px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.18em] text-[#cbbd9d] backdrop-blur-sm sm:inline-block">
+        <span
+          className="hidden border px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.18em] backdrop-blur-sm sm:inline-block"
+          style={{
+            backgroundColor: theme.hudBg,
+            borderColor: theme.hudBorder,
+            color: theme.hudMuted,
+          }}
+        >
           {isEmpty ? 'Esc · Return Blank' : 'Esc · Fold & File'}
         </span>
       </div>
@@ -660,21 +714,27 @@ export default function TypewriterEditor({
       <div
         ref={paperSurfaceRef}
         style={sheetStyle}
-        className="pointer-events-auto fixed left-1/2 flex -translate-x-1/2 flex-col overflow-hidden border border-[#7c6238]/60 bg-[#efe5cb] shadow-[0_28px_90px_rgba(0,0,0,0.72)]"
+        className="typo-print-sheet pointer-events-auto fixed left-1/2 flex -translate-x-1/2 flex-col overflow-hidden border shadow-[0_28px_90px_rgba(0,0,0,0.68)] transition-colors duration-500"
       >
-        {/* Subtle archival paper fiber & vignette overlay */}
-        <div className="pointer-events-none absolute inset-0 typo-paper-grain" />
+        <div className="no-print pointer-events-none absolute inset-0 typo-paper-grain" />
 
-        {/* Dynamic soft torch glow tracking caret line (rest stays comfortably dimmed) */}
+        {/* Dynamic soft torch glow tracking caret line */}
         <div
-          className="pointer-events-none absolute inset-0 z-10 transition-[background] duration-75"
+          className="no-print pointer-events-none absolute inset-0 z-10 transition-[background] duration-75"
           style={{
-            background: `radial-gradient(ellipse 68% 22% at ${caretGuide.leftPct}% ${caretGuide.top}px, rgba(255, 240, 198, 0.28) 0%, rgba(255, 224, 150, 0.08) 48%, rgba(24, 17, 10, 0.24) 100%)`,
+            background: `radial-gradient(ellipse 70% 24% at ${caretGuide.leftPct}% ${caretGuide.top}px, rgba(${theme.guideGlowRgb}, 0.28) 0%, rgba(${theme.guideGlowRgb}, 0.08) 48%, rgba(20, 14, 8, ${theme.sheetDimAlpha}) 100%)`,
           }}
         />
 
-        {/* Minimal Floating Formatting Bar (pinned cleanly at top paper margin) */}
-        <div className="relative z-20 flex flex-wrap items-center justify-between gap-2 border-b border-[#7a5f37]/30 bg-[#e6d7b4]/92 px-3 py-2 backdrop-blur-xs">
+        {/* Minimal Floating Formatting Bar */}
+        <div
+          className="no-print relative z-20 flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2 backdrop-blur-xs transition-colors duration-500"
+          style={{
+            backgroundColor: theme.toolbarBg,
+            borderColor: theme.toolbarBorder,
+            color: theme.inkColor,
+          }}
+        >
           <div className="flex flex-wrap items-center gap-0.5">
             <button
               type="button"
@@ -683,11 +743,12 @@ export default function TypewriterEditor({
               title="Heading 1"
               aria-label="Heading 1"
               aria-pressed={activeBlock?.type === 'heading1'}
-              className={`flex h-7 w-7 items-center justify-center rounded-sm transition ${
+              className="flex h-7 w-7 items-center justify-center rounded-sm transition hover:bg-black/10"
+              style={
                 activeBlock?.type === 'heading1'
-                  ? 'bg-[#2a2116] text-[#f0dfb8]'
-                  : 'text-[#3a2e1f] hover:bg-[#cbb588]/60'
-              }`}
+                  ? { backgroundColor: theme.inkColor, color: theme.paperBgCenter }
+                  : { color: theme.inkColor }
+              }
             >
               <Heading1 className="h-3.5 w-3.5" />
             </button>
@@ -698,22 +759,23 @@ export default function TypewriterEditor({
               title="Heading 2"
               aria-label="Heading 2"
               aria-pressed={activeBlock?.type === 'heading2'}
-              className={`flex h-7 w-7 items-center justify-center rounded-sm transition ${
+              className="flex h-7 w-7 items-center justify-center rounded-sm transition hover:bg-black/10"
+              style={
                 activeBlock?.type === 'heading2'
-                  ? 'bg-[#2a2116] text-[#f0dfb8]'
-                  : 'text-[#3a2e1f] hover:bg-[#cbb588]/60'
-              }`}
+                  ? { backgroundColor: theme.inkColor, color: theme.paperBgCenter }
+                  : { color: theme.inkColor }
+              }
             >
               <Heading2 className="h-3.5 w-3.5" />
             </button>
-            <span className="mx-1 h-4 w-px bg-[#7a5f37]/30" />
+            <span className="mx-1 h-4 w-px bg-black/15" />
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
               onClick={() => applyInlineFormat('bold')}
               title="Bold (double-struck ink)"
               aria-label="Bold"
-              className="flex h-7 w-7 items-center justify-center rounded-sm text-[#3a2e1f] transition hover:bg-[#cbb588]/60"
+              className="flex h-7 w-7 items-center justify-center rounded-sm transition hover:bg-black/10"
             >
               <Bold className="h-3.5 w-3.5" />
             </button>
@@ -723,7 +785,7 @@ export default function TypewriterEditor({
               onClick={() => applyInlineFormat('italic')}
               title="Italic"
               aria-label="Italic"
-              className="flex h-7 w-7 items-center justify-center rounded-sm text-[#3a2e1f] transition hover:bg-[#cbb588]/60"
+              className="flex h-7 w-7 items-center justify-center rounded-sm transition hover:bg-black/10"
             >
               <Italic className="h-3.5 w-3.5" />
             </button>
@@ -733,7 +795,7 @@ export default function TypewriterEditor({
               onClick={() => applyInlineFormat('underline')}
               title="Underline"
               aria-label="Underline"
-              className="flex h-7 w-7 items-center justify-center rounded-sm text-[#3a2e1f] transition hover:bg-[#cbb588]/60"
+              className="flex h-7 w-7 items-center justify-center rounded-sm transition hover:bg-black/10"
             >
               <Underline className="h-3.5 w-3.5" />
             </button>
@@ -743,11 +805,11 @@ export default function TypewriterEditor({
               onClick={() => applyInlineFormat('highlight')}
               title="Archival Highlight"
               aria-label="Highlight"
-              className="flex h-7 w-7 items-center justify-center rounded-sm text-[#3a2e1f] transition hover:bg-[#cbb588]/60"
+              className="flex h-7 w-7 items-center justify-center rounded-sm transition hover:bg-black/10"
             >
               <Highlighter className="h-3.5 w-3.5" />
             </button>
-            <span className="mx-1 h-4 w-px bg-[#7a5f37]/30" />
+            <span className="mx-1 h-4 w-px bg-black/15" />
             <button
               type="button"
               onMouseDown={(e) => e.preventDefault()}
@@ -755,11 +817,12 @@ export default function TypewriterEditor({
               title="Checklist item"
               aria-label="Checklist"
               aria-pressed={activeBlock?.type === 'checklist'}
-              className={`flex h-7 w-7 items-center justify-center rounded-sm transition ${
+              className="flex h-7 w-7 items-center justify-center rounded-sm transition hover:bg-black/10"
+              style={
                 activeBlock?.type === 'checklist'
-                  ? 'bg-[#2a2116] text-[#f0dfb8]'
-                  : 'text-[#3a2e1f] hover:bg-[#cbb588]/60'
-              }`}
+                  ? { backgroundColor: theme.inkColor, color: theme.paperBgCenter }
+                  : { color: theme.inkColor }
+              }
             >
               <CheckSquare className="h-3.5 w-3.5" />
             </button>
@@ -769,7 +832,7 @@ export default function TypewriterEditor({
               onClick={() => fileInputRef.current?.click()}
               title="Attach retro photo"
               aria-label="Add photo"
-              className="flex h-7 items-center gap-1 rounded-sm px-1.5 font-mono text-[10px] uppercase tracking-wider text-[#3a2e1f] transition hover:bg-[#cbb588]/60 disabled:opacity-50"
+              className="flex h-7 items-center gap-1 rounded-sm px-1.5 font-mono text-[10px] uppercase tracking-wider transition hover:bg-black/10 disabled:opacity-50"
             >
               <ImagePlus className="h-3.5 w-3.5" />
               <span className="hidden sm:inline">{uploadingPhoto ? 'Pinning…' : 'Photo'}</span>
@@ -783,31 +846,42 @@ export default function TypewriterEditor({
             />
           </div>
 
-          <div className="flex items-center gap-2 font-mono text-[10px] uppercase tracking-wider text-[#5b482e]">
-            {fileNumber !== null && (
-              <span className="font-semibold text-[#96241e]">
-                #{String(fileNumber).padStart(3, '0')}
-              </span>
-            )}
-            <span>
-              Page {currentPage}/{totalPages}
-            </span>
-            <span className="border-l border-[#7a5f37]/30 pl-2">
-              {saveStatus === 'saving'
-                ? 'Saving…'
-                : saveStatus === 'saved'
-                  ? 'Saved'
-                  : saveStatus === 'error'
-                    ? 'Save err'
-                    : isEmpty
-                      ? 'Blank'
-                      : 'Draft'}
+          <div className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider">
+            <button
+              type="button"
+              disabled={exporting}
+              onClick={() => void handleExportImage()}
+              title="Export page as vintage PNG image"
+              aria-label="Export PNG"
+              className="flex h-7 items-center gap-1 rounded-sm px-1.5 transition hover:bg-black/10 disabled:opacity-50"
+              style={{ color: theme.inkMuted }}
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">{exporting ? 'Exporting…' : 'PNG'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handlePrint}
+              title="Print / Save as PDF"
+              aria-label="Print PDF"
+              className="flex h-7 w-7 items-center justify-center rounded-sm transition hover:bg-black/10"
+              style={{ color: theme.inkMuted }}
+            >
+              <Printer className="h-3.5 w-3.5" />
+            </button>
+            <span className="border-l border-black/15 pl-2" style={{ color: theme.inkMuted }}>
+              {fileNumber !== null && (
+                <span className="mr-1.5 font-semibold" style={{ color: theme.inkAccent }}>
+                  #{String(fileNumber).padStart(3, '0')}
+                </span>
+              )}
+              P.{currentPage}/{totalPages}
             </span>
           </div>
         </div>
 
         {photoError && (
-          <div className="relative z-20 bg-[#96241e]/90 px-3 py-1 font-mono text-[11px] text-[#f7ebd0]">
+          <div className="no-print relative z-20 bg-[#96241e]/90 px-3 py-1 font-mono text-[11px] text-[#f7ebd0]">
             {photoError}
           </div>
         )}
@@ -818,8 +892,10 @@ export default function TypewriterEditor({
           onScroll={handleScroll}
           className="relative z-15 flex-1 overflow-y-auto px-8 pb-20 pt-5 sm:px-12"
         >
-          {/* Red typewriter margin line */}
-          <div className="pointer-events-none fixed left-6 top-0 hidden h-full w-px bg-[#a23630]/20 sm:block" />
+          <div
+            className="no-print pointer-events-none fixed left-6 top-0 hidden h-full w-px sm:block"
+            style={{ backgroundColor: theme.paperMarginLine }}
+          />
 
           <div className="space-y-1.5">
             {content.blocks.map((block, index) => {
@@ -829,27 +905,44 @@ export default function TypewriterEditor({
               return (
                 <div key={block.id}>
                   {showPageBreak && (
-                    <div className="my-6 flex items-center gap-3 font-mono text-[10px] uppercase tracking-[0.3em] text-[#6d5738]/70">
-                      <span className="h-px flex-1 border-t border-dashed border-[#7a5f37]/45" />
+                    <div
+                      className="my-6 flex items-center gap-3 font-mono text-[10px] uppercase tracking-[0.3em]"
+                      style={{ color: theme.inkMuted }}
+                    >
+                      <span
+                        className="h-px flex-1 border-t border-dashed"
+                        style={{ borderColor: theme.toolbarBorder }}
+                      />
                       <span>Page {pageNum}</span>
-                      <span className="h-px flex-1 border-t border-dashed border-[#7a5f37]/45" />
+                      <span
+                        className="h-px flex-1 border-t border-dashed"
+                        style={{ borderColor: theme.toolbarBorder }}
+                      />
                     </div>
                   )}
 
                   {block.type === 'image' ? (
                     <figure
-                      className="group relative my-4 inline-block max-w-full bg-[#f5ebd2] p-3 pb-4 shadow-[0_10px_28px_rgba(28,18,8,0.28)]"
-                      style={{ transform: `rotate(${block.tiltDeg}deg)` }}
+                      className="group relative my-4 inline-block max-w-full p-3 pb-4 shadow-[0_10px_28px_rgba(28,18,8,0.28)]"
+                      style={{
+                        transform: `rotate(${block.tiltDeg}deg)`,
+                        backgroundColor: theme.polaroidBg,
+                      }}
                     >
-                      {/* Masking tape strips */}
-                      <span className="pointer-events-none absolute -left-3 -top-2 h-4 w-12 -rotate-12 bg-[#d8c18b]/80 shadow-xs" />
-                      <span className="pointer-events-none absolute -right-3 -top-2 h-4 w-12 rotate-12 bg-[#d8c18b]/80 shadow-xs" />
+                      <span
+                        className="pointer-events-none absolute -left-3 -top-2 h-4 w-12 -rotate-12 shadow-xs"
+                        style={{ backgroundColor: theme.tapeColor }}
+                      />
+                      <span
+                        className="pointer-events-none absolute -right-3 -top-2 h-4 w-12 rotate-12 shadow-xs"
+                        style={{ backgroundColor: theme.tapeColor }}
+                      />
 
                       <button
                         type="button"
                         onClick={() => handleRemoveImage(block.id)}
                         aria-label="Remove photo"
-                        className="absolute right-1.5 top-1.5 z-10 flex h-6 w-6 items-center justify-center rounded-full bg-[#1a140f]/75 text-[#f0dfb8] opacity-0 transition group-hover:opacity-100 hover:bg-[#96241e]"
+                        className="no-print absolute right-1.5 top-1.5 z-10 flex h-6 w-6 items-center justify-center rounded-full bg-[#1a140f]/75 text-[#f0dfb8] opacity-0 transition group-hover:opacity-100 hover:bg-[#96241e]"
                       >
                         <Trash2 className="h-3 w-3" />
                       </button>
@@ -859,7 +952,8 @@ export default function TypewriterEditor({
                         <img
                           src={block.src}
                           alt={block.caption || 'Attached archival photo'}
-                          className="max-h-64 w-auto max-w-full object-contain typo-retro-photo"
+                          className="max-h-64 w-auto max-w-full object-contain transition-[filter] duration-500"
+                          style={{ filter: theme.photoFilterCss }}
                         />
                         <div className="pointer-events-none absolute inset-0 typo-retro-vignette" />
                       </div>
@@ -869,13 +963,15 @@ export default function TypewriterEditor({
                         value={block.caption}
                         onChange={(e) => handleImageCaptionChange(block.id, e.target.value)}
                         placeholder="Type caption…"
-                        className="mt-2 w-full bg-transparent text-center font-display text-xs text-[#3b2f21] placeholder-[#867154] outline-none"
+                        className="mt-2 w-full bg-transparent text-center font-display text-xs outline-none"
+                        style={{ color: theme.inkMuted }}
                       />
                     </figure>
                   ) : (
                     <EditableBlockRow
                       block={block}
                       index={index}
+                      theme={theme}
                       registerRef={registerRef}
                       onSyncRuns={handleSyncRuns}
                       onFocusBlock={(id) => {
@@ -893,15 +989,35 @@ export default function TypewriterEditor({
           </div>
         </div>
 
+        {/* Bottom subtle desk status stamp: sync state, word count, date stamp */}
+        <div
+          className="no-print relative z-20 flex items-center justify-between border-t px-4 py-1.5 font-mono text-[10px] uppercase tracking-[0.16em] transition-colors duration-500"
+          style={{
+            backgroundColor: theme.toolbarBg,
+            borderColor: theme.toolbarBorder,
+            color: theme.inkMuted,
+          }}
+        >
+          <span>{syncLabel}</span>
+          <span>
+            {wordCount} {wordCount === 1 ? 'word' : 'words'}
+          </span>
+          <span>{todayStamp}</span>
+        </div>
+
         {/* Synchronized Metallic Paper Guide Rod & Sliding Letter Guide Torch */}
         <div
-          className="pointer-events-none absolute inset-x-0 z-20 transition-[top] duration-75"
+          className="no-print pointer-events-none absolute inset-x-0 z-20 transition-[top] duration-75"
           style={{ top: `${caretGuide.top}px` }}
         >
           <div className="h-[2px] w-full bg-gradient-to-b from-[#d8d1c2]/80 via-[#8d8575]/75 to-[#3d372f]/70 shadow-[0_1px_4px_rgba(0,0,0,0.35)]" />
           <div
-            className="absolute -top-[5px] h-3 w-3 -translate-x-1/2 rounded-[2px] border border-[#c89b3c] bg-[#2a2117]/90 shadow-[0_0_14px_rgba(255,204,112,0.85)] transition-[left] duration-75"
-            style={{ left: `${caretGuide.leftPct}%` }}
+            className="absolute -top-[5px] h-3 w-3 -translate-x-1/2 rounded-[2px] border bg-[#2a2117]/90 transition-[left] duration-75"
+            style={{
+              left: `${caretGuide.leftPct}%`,
+              borderColor: theme.hudAccent,
+              boxShadow: `0 0 14px rgba(${theme.guideGlowRgb}, 0.9)`,
+            }}
           />
         </div>
       </div>

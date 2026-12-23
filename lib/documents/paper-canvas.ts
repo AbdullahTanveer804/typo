@@ -1,3 +1,4 @@
+import { resolveTheme, type ThemeConfig } from '@/lib/themes/themeConfig';
 import {
   formatFileNumber,
   runsToPlainText,
@@ -17,6 +18,7 @@ function drawArchivalPaperBackground(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
+  theme: ThemeConfig,
   seed = 707,
 ) {
   const rng = createRng(seed);
@@ -29,19 +31,22 @@ function drawArchivalPaperBackground(
     height * 0.5,
     Math.max(width, height) * 0.72,
   );
-  grad.addColorStop(0, '#f3ebd5');
-  grad.addColorStop(0.68, '#e8dab7');
-  grad.addColorStop(1, '#cfba8e');
+  grad.addColorStop(0, theme.paperBgCenter);
+  grad.addColorStop(0.68, theme.paperBgMid);
+  grad.addColorStop(1, theme.paperBgEdge);
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, width, height);
 
-  // Subtle paper fiber grain
+  // Subtle paper fiber grain (softer in minimalist daylight theme)
+  const grainAlpha = theme.id === 'daylight' ? 0.018 : 0.045;
   const count = Math.floor((width * height) / 420);
   for (let i = 0; i < count; i++) {
     const x = rng() * width;
     const y = rng() * height;
     ctx.fillStyle =
-      rng() > 0.5 ? 'rgba(92, 68, 36, 0.045)' : 'rgba(255, 250, 236, 0.08)';
+      rng() > 0.5
+        ? `rgba(72, 54, 34, ${grainAlpha})`
+        : `rgba(255, 250, 236, ${grainAlpha * 1.4})`;
     ctx.fillRect(x, y, 2 + rng() * 2, 1.5);
   }
 
@@ -49,10 +54,10 @@ function drawArchivalPaperBackground(
   for (const frac of [1 / 3, 2 / 3]) {
     const cy = Math.round(height * frac);
     const crease = ctx.createLinearGradient(0, cy - 10, 0, cy + 10);
-    crease.addColorStop(0, 'rgba(70, 50, 22, 0)');
-    crease.addColorStop(0.48, 'rgba(70, 50, 22, 0.08)');
-    crease.addColorStop(0.52, 'rgba(255, 248, 225, 0.1)');
-    crease.addColorStop(1, 'rgba(70, 50, 22, 0)');
+    crease.addColorStop(0, 'rgba(60, 44, 24, 0)');
+    crease.addColorStop(0.48, theme.id === 'daylight' ? 'rgba(60, 60, 60, 0.04)' : 'rgba(60, 44, 24, 0.08)');
+    crease.addColorStop(0.52, 'rgba(255, 252, 240, 0.1)');
+    crease.addColorStop(1, 'rgba(60, 44, 24, 0)');
     ctx.fillStyle = crease;
     ctx.fillRect(0, cy - 10, width, 20);
   }
@@ -111,6 +116,7 @@ function drawWrappedRuns(
   fontSize: number,
   lineHeight: number,
   fontFamily: string,
+  theme: ThemeConfig,
   options?: { strikethrough?: boolean; maxY?: number },
 ): number {
   const words = flattenRunsToWords(runs);
@@ -138,20 +144,21 @@ function drawWrappedRuns(
     }
 
     if (word.highlight) {
-      ctx.fillStyle = 'rgba(218, 179, 72, 0.38)';
+      ctx.fillStyle = theme.highlightBg;
       ctx.fillRect(cursorX - 2, cursorY - fontSize * 0.85, wordWidth + 4, fontSize * 1.12);
     }
 
-    // Double-struck bold ink effect
-    ctx.fillStyle = 'rgba(26, 22, 18, 0.9)';
+    ctx.fillStyle = theme.inkColor;
     ctx.fillText(word.text, cursorX, cursorY);
     if (word.bold) {
-      ctx.fillStyle = 'rgba(26, 22, 18, 0.42)';
+      ctx.save();
+      ctx.globalAlpha = 0.42;
       ctx.fillText(word.text, cursorX + 0.9, cursorY + 0.4);
+      ctx.restore();
     }
 
     if (word.underline) {
-      ctx.strokeStyle = 'rgba(26, 22, 18, 0.85)';
+      ctx.strokeStyle = theme.inkColor;
       ctx.lineWidth = Math.max(1.5, fontSize * 0.06);
       ctx.beginPath();
       ctx.moveTo(cursorX, cursorY + 4);
@@ -160,7 +167,7 @@ function drawWrappedRuns(
     }
 
     if (options?.strikethrough) {
-      ctx.strokeStyle = 'rgba(130, 34, 28, 0.8)';
+      ctx.strokeStyle = theme.inkAccent;
       ctx.lineWidth = Math.max(2, fontSize * 0.08);
       ctx.beginPath();
       ctx.moveTo(cursorX, cursorY - fontSize * 0.32);
@@ -176,22 +183,23 @@ function drawWrappedRuns(
 
 export async function renderDocumentToCanvas(
   content: DocumentContent,
-  options?: { width?: number; height?: number },
+  options?: { width?: number; height?: number; theme?: ThemeConfig },
 ): Promise<HTMLCanvasElement> {
   const width = options?.width ?? 1024;
   const height = options?.height ?? 1408;
+  const theme = options?.theme ?? resolveTheme('wwii');
 
   const canvas = document.createElement('canvas');
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d')!;
 
-  drawArchivalPaperBackground(ctx, width, height, 512);
+  drawArchivalPaperBackground(ctx, width, height, theme, 512);
 
-  // Classic red typewriter margin line
+  // Classic margin line
   const marginLeft = Math.round(width * 0.095);
   const contentWidth = Math.round(width * 0.81);
-  ctx.strokeStyle = 'rgba(162, 54, 48, 0.28)';
+  ctx.strokeStyle = theme.paperMarginLine;
   ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.moveTo(marginLeft - 18, 56);
@@ -199,15 +207,18 @@ export async function renderDocumentToCanvas(
   ctx.stroke();
 
   // Top subtle bureau header line
-  ctx.fillStyle = 'rgba(72, 58, 38, 0.42)';
+  ctx.fillStyle = theme.inkMuted;
+  ctx.save();
+  ctx.globalAlpha = 0.65;
   ctx.font = 'bold 16px "Courier New", monospace';
-  ctx.fillText('TYPO · ARCHIVAL SHEET', marginLeft, 62);
-  ctx.strokeStyle = 'rgba(72, 58, 38, 0.22)';
+  ctx.fillText(`TYPO · ${theme.shortName.toUpperCase()}`, marginLeft, 62);
+  ctx.strokeStyle = theme.toolbarBorder;
   ctx.lineWidth = 1.5;
   ctx.beginPath();
   ctx.moveTo(marginLeft, 76);
   ctx.lineTo(marginLeft + contentWidth, 76);
   ctx.stroke();
+  ctx.restore();
 
   const fontFamily = '"Special Elite", "Courier New", monospace';
   let y = 132;
@@ -226,14 +237,18 @@ export async function renderDocumentToCanvas(
         40,
         52,
         fontFamily,
+        theme,
         { maxY },
       );
-      ctx.strokeStyle = 'rgba(34, 26, 18, 0.6)';
+      ctx.strokeStyle = theme.inkColor;
+      ctx.save();
+      ctx.globalAlpha = 0.52;
       ctx.lineWidth = 3;
       ctx.beginPath();
       ctx.moveTo(marginLeft, nextY - 36);
       ctx.lineTo(marginLeft + contentWidth * 0.72, nextY - 36);
       ctx.stroke();
+      ctx.restore();
       y = nextY + 14;
     } else if (block.type === 'heading2') {
       y =
@@ -246,15 +261,16 @@ export async function renderDocumentToCanvas(
           31,
           42,
           fontFamily,
+          theme,
           { maxY },
         ) + 10;
     } else if (block.type === 'checklist') {
       const boxSize = 22;
-      ctx.strokeStyle = 'rgba(28, 22, 16, 0.85)';
+      ctx.strokeStyle = theme.inkColor;
       ctx.lineWidth = 2.4;
       ctx.strokeRect(marginLeft, y - 19, boxSize, boxSize);
       if (block.checked) {
-        ctx.strokeStyle = 'rgba(150, 36, 30, 0.9)';
+        ctx.strokeStyle = theme.inkAccent;
         ctx.lineWidth = 3.2;
         ctx.beginPath();
         ctx.moveTo(marginLeft + 3, y - 8);
@@ -272,6 +288,7 @@ export async function renderDocumentToCanvas(
           24,
           36,
           fontFamily,
+          theme,
           { strikethrough: block.checked, maxY },
         ) + 8;
     } else if (block.type === 'image') {
@@ -292,18 +309,18 @@ export async function renderDocumentToCanvas(
       ctx.translate(cx, cy);
       ctx.rotate((block.tiltDeg * Math.PI) / 180);
 
-      // Drop shadow
-      ctx.shadowColor = 'rgba(20, 14, 8, 0.32)';
+      // Drop shadow & Polaroid print card
+      ctx.shadowColor = 'rgba(20, 14, 8, 0.28)';
       ctx.shadowBlur = 18;
       ctx.shadowOffsetY = 6;
-      ctx.fillStyle = '#f2e8cf';
+      ctx.fillStyle = theme.polaroidBg;
       ctx.fillRect(-(frameW + pad * 2) / 2, -totalH / 2, frameW + pad * 2, totalH);
       ctx.shadowColor = 'transparent';
 
-      // Photo with WWII vintage sepia/contrast filter
+      // Theme-matched retro/vintage photo filter
       if (img) {
         ctx.save();
-        ctx.filter = 'sepia(0.58) contrast(1.08) brightness(0.92) saturate(0.75)';
+        ctx.filter = theme.photoFilterCss;
         ctx.drawImage(img, -frameW / 2, -totalH / 2 + pad, frameW, frameH);
         ctx.restore();
       } else {
@@ -312,7 +329,7 @@ export async function renderDocumentToCanvas(
       }
 
       // Masking tape corners
-      ctx.fillStyle = 'rgba(224, 204, 152, 0.72)';
+      ctx.fillStyle = theme.tapeColor;
       ctx.save();
       ctx.translate(-frameW / 2, -totalH / 2 + 6);
       ctx.rotate(-0.42);
@@ -326,7 +343,7 @@ export async function renderDocumentToCanvas(
       ctx.restore();
 
       if (block.caption.trim()) {
-        ctx.fillStyle = 'rgba(32, 26, 18, 0.78)';
+        ctx.fillStyle = theme.inkMuted;
         ctx.font = `18px ${fontFamily}`;
         ctx.textAlign = 'center';
         ctx.fillText(block.caption.trim().slice(0, 56), 0, totalH / 2 - 16);
@@ -340,9 +357,18 @@ export async function renderDocumentToCanvas(
         y += 28;
       } else {
         y =
-          drawWrappedRuns(ctx, block.runs, marginLeft, y, contentWidth, 24, 37, fontFamily, {
-            maxY,
-          }) + 8;
+          drawWrappedRuns(
+            ctx,
+            block.runs,
+            marginLeft,
+            y,
+            contentWidth,
+            24,
+            37,
+            fontFamily,
+            theme,
+            { maxY },
+          ) + 8;
       }
     }
   }
@@ -350,11 +376,15 @@ export async function renderDocumentToCanvas(
   return canvas;
 }
 
-export function renderFoldedFlapCanvas(meta: {
-  fileNumber: number;
-  dateStr: string;
-  firstLine: string;
-}): HTMLCanvasElement {
+export function renderFoldedFlapCanvas(
+  meta: {
+    fileNumber: number;
+    dateStr: string;
+    firstLine: string;
+  },
+  theme?: ThemeConfig,
+): HTMLCanvasElement {
+  const activeTheme = theme ?? resolveTheme('wwii');
   const width = 768;
   const height = 384;
   const canvas = document.createElement('canvas');
@@ -364,7 +394,6 @@ export function renderFoldedFlapCanvas(meta: {
 
   const rng = createRng(900 + meta.fileNumber * 17);
 
-  // Manila-aged folded paper exterior
   const grad = ctx.createRadialGradient(
     width * 0.5,
     height * 0.45,
@@ -373,32 +402,35 @@ export function renderFoldedFlapCanvas(meta: {
     height * 0.5,
     width * 0.72,
   );
-  grad.addColorStop(0, '#e3d1a8');
-  grad.addColorStop(0.75, '#cfb784');
-  grad.addColorStop(1, '#ae9462');
+  grad.addColorStop(0, activeTheme.paperBgCenter);
+  grad.addColorStop(0.75, activeTheme.paperBgMid);
+  grad.addColorStop(1, activeTheme.paperBgEdge);
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, width, height);
 
-  // Fiber texture
-  for (let i = 0; i < 1400; i++) {
+  // Subtle fiber texture
+  const fiberAlpha = activeTheme.id === 'daylight' ? 0.018 : 0.05;
+  for (let i = 0; i < 1200; i++) {
     ctx.fillStyle =
-      rng() > 0.5 ? 'rgba(82, 58, 26, 0.055)' : 'rgba(255, 248, 224, 0.08)';
+      rng() > 0.5
+        ? `rgba(72, 54, 30, ${fiberAlpha})`
+        : `rgba(255, 248, 224, ${fiberAlpha * 1.4})`;
     ctx.fillRect(rng() * width, rng() * height, 3, 1.5);
   }
 
   // Border rule
-  ctx.strokeStyle = 'rgba(68, 50, 26, 0.34)';
+  ctx.strokeStyle = activeTheme.toolbarBorder;
   ctx.lineWidth = 3;
   ctx.strokeRect(24, 24, width - 48, height - 48);
 
-  // Top-left red archival file stamp
+  // Top-left archival file stamp
   ctx.save();
   ctx.translate(168, 108);
   ctx.rotate(-0.07);
-  ctx.strokeStyle = 'rgba(155, 34, 28, 0.85)';
+  ctx.strokeStyle = activeTheme.inkAccent;
   ctx.lineWidth = 5;
   ctx.strokeRect(-116, -34, 232, 68);
-  ctx.fillStyle = 'rgba(155, 34, 28, 0.9)';
+  ctx.fillStyle = activeTheme.inkAccent;
   ctx.font = 'bold 34px "Courier New", monospace';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -406,16 +438,16 @@ export function renderFoldedFlapCanvas(meta: {
   ctx.restore();
 
   // Top-right formatted date
-  ctx.fillStyle = 'rgba(38, 28, 18, 0.82)';
+  ctx.fillStyle = activeTheme.inkColor;
   ctx.font = 'bold 22px "Courier New", monospace';
   ctx.textAlign = 'right';
   ctx.fillText(meta.dateStr, width - 52, 102);
   ctx.font = '14px "Courier New", monospace';
-  ctx.fillStyle = 'rgba(68, 52, 32, 0.65)';
+  ctx.fillStyle = activeTheme.inkMuted;
   ctx.fillText('DATE FILED', width - 52, 126);
 
   // Divider
-  ctx.strokeStyle = 'rgba(54, 38, 20, 0.32)';
+  ctx.strokeStyle = activeTheme.toolbarBorder;
   ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.moveTo(52, 178);
@@ -424,18 +456,18 @@ export function renderFoldedFlapCanvas(meta: {
 
   // First line preview
   ctx.textAlign = 'left';
-  ctx.fillStyle = 'rgba(68, 52, 32, 0.62)';
+  ctx.fillStyle = activeTheme.inkMuted;
   ctx.font = 'bold 14px "Courier New", monospace';
   ctx.fillText('SUBJECT / FIRST LINE:', 52, 214);
 
   const preview = (meta.firstLine.trim() || 'Untitled dispatch').slice(0, 62);
-  ctx.fillStyle = 'rgba(26, 20, 14, 0.88)';
+  ctx.fillStyle = activeTheme.inkColor;
   ctx.font = '28px "Special Elite", "Courier New", monospace';
   ctx.fillText(preview.length > 34 ? preview.slice(0, 34) + '…' : preview, 52, 268);
 
   if (preview.length > 34) {
     ctx.font = '22px "Special Elite", "Courier New", monospace';
-    ctx.fillStyle = 'rgba(34, 26, 18, 0.72)';
+    ctx.fillStyle = activeTheme.inkMuted;
     ctx.fillText(preview.slice(34, 62), 52, 308);
   }
 

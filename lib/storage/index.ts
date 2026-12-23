@@ -27,8 +27,12 @@ export function getStorageMode(): StorageMode {
 
 export function getStorage(): StorageRepository {
   const mode = getStorageMode();
-  if (globalForStorage.__typoStorage?.mode === mode) {
-    return globalForStorage.__typoStorage.repo;
+  const cached = globalForStorage.__typoStorage;
+  if (
+    cached?.mode === mode &&
+    typeof cached.repo.updateProfileTheme === 'function'
+  ) {
+    return cached.repo;
   }
 
   const repo: StorageRepository =

@@ -3,6 +3,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import type { TypewriterAudioEngine } from '@/lib/audio/typewriterAudio';
 import type { DocumentRecord } from '@/lib/storage/types';
+import type { ThemeConfig } from '@/lib/themes/themeConfig';
 import type { PaperScreenRect } from '@/lib/three/active-paper';
 import {
   SceneManager,
@@ -39,6 +40,7 @@ export interface TypewriterRoomHandle {
 interface TypewriterRoomProps {
   cameraMode: CameraMode;
   documents: DocumentRecord[];
+  theme: ThemeConfig;
   onHoverHit?: (hit: HoverHit) => void;
   onSelectHit?: (hit: Exclude<HoverHit, null>) => void;
   onPaperRectChange?: (rect: PaperScreenRect | null) => void;
@@ -46,7 +48,7 @@ interface TypewriterRoomProps {
 
 const TypewriterRoom = forwardRef<TypewriterRoomHandle, TypewriterRoomProps>(
   function TypewriterRoom(
-    { cameraMode, documents, onHoverHit, onSelectHit, onPaperRectChange },
+    { cameraMode, documents, theme, onHoverHit, onSelectHit, onPaperRectChange },
     ref,
   ) {
     const containerRef = useRef<HTMLDivElement | null>(null);
@@ -86,8 +88,15 @@ const TypewriterRoom = forwardRef<TypewriterRoomHandle, TypewriterRoomProps>(
     }, [cameraMode]);
 
     useEffect(() => {
-      managerRef.current?.setDocuments(documents);
-    }, [documents]);
+      managerRef.current?.setDocuments(documents, theme);
+    }, [documents, theme]);
+
+    const themeInitializedRef = useRef(false);
+    useEffect(() => {
+      if (!managerRef.current) return;
+      managerRef.current.setTheme(theme, !themeInitializedRef.current);
+      themeInitializedRef.current = true;
+    }, [theme]);
 
     useImperativeHandle(ref, () => ({
       openNewPaper: (frontCanvas, audio) =>

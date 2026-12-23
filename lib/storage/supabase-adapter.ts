@@ -34,15 +34,25 @@ export class SupabaseStorageRepository implements StorageRepository {
   }
 
   async listProfiles(): Promise<PublicProfile[]> {
-    const { data, error } = await this.client
-      .from('profiles')
-      .select(PUBLIC_PROFILE_COLUMNS)
-      .order('created_at', { ascending: true });
+    const [{ data, error }, { data: docRows }] = await Promise.all([
+      this.client
+        .from('profiles')
+        .select(PUBLIC_PROFILE_COLUMNS)
+        .order('created_at', { ascending: true }),
+      this.client.from('documents').select('profile_id'),
+    ]);
 
     if (error) {
       throw new Error(`Failed to list profiles: ${error.message}`);
     }
-    return (data ?? []) as PublicProfile[];
+    const counts = new Map<string, number>();
+    for (const row of (docRows ?? []) as Array<{ profile_id: string }>) {
+      counts.set(row.profile_id, (counts.get(row.profile_id) ?? 0) + 1);
+    }
+    return ((data ?? []) as PublicProfile[]).map((p) => ({
+      ...p,
+      document_count: counts.get(p.id) ?? 0,
+    }));
   }
 
   async getProfileById(id: string): Promise<ProfileRecord | null> {
@@ -88,7 +98,24 @@ export class SupabaseStorageRepository implements StorageRepository {
     if (error) {
       throw new Error(`Failed to create profile: ${error.message}`);
     }
-    return data as PublicProfile;
+    return { ...(data as PublicProfile), document_count: 0 };
+  }
+
+  async updateProfileTheme(
+    profileId: string,
+    themeId: string,
+  ): Promise<PublicProfile | null> {
+    const { data, error } = await this.client
+      .from('profiles')
+      .update({ theme_id: themeId })
+      .eq('id', profileId)
+      .select(PUBLIC_PROFILE_COLUMNS)
+      .maybeSingle();
+
+    if (error) {
+      throw new Error(`Failed to update profile theme: ${error.message}`);
+    }
+    return (data as PublicProfile | null) ?? null;
   }
 
   async listDocuments(profileId: string): Promise<DocumentRecord[]> {

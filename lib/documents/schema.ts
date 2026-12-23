@@ -204,3 +204,39 @@ export function formatArchivalDate(isoString?: string): string {
 export function formatFileNumber(num: number): string {
   return `FILE #${String(Math.max(1, num)).padStart(3, '0')}`;
 }
+
+export function countWords(content: DocumentContent): number {
+  let count = 0;
+  for (const block of content.blocks) {
+    if (block.type === 'image') {
+      if (block.caption.trim()) {
+        count += block.caption.trim().split(/\s+/).length;
+      }
+      continue;
+    }
+    const text = runsToPlainText(block.runs).trim();
+    if (text) {
+      count += text.split(/\s+/).length;
+    }
+  }
+  return count;
+}
+
+export function inspectDocumentFeatures(raw: unknown): {
+  hasPhotos: boolean;
+  hasChecklists: boolean;
+  wordCount: number;
+} {
+  const parsed = parseDocumentContent(raw);
+  let hasPhotos = false;
+  let hasChecklists = false;
+  for (const block of parsed.blocks) {
+    if (block.type === 'image') hasPhotos = true;
+    if (block.type === 'checklist') hasChecklists = true;
+  }
+  return {
+    hasPhotos,
+    hasChecklists,
+    wordCount: countWords(parsed),
+  };
+}

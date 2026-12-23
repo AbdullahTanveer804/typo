@@ -74,7 +74,7 @@ dialog::backdrop {
 }
 
 .typo-highlight {
-  background: rgba(218, 178, 72, 0.36);
+  background: var(--typo-highlight-bg, rgba(218, 178, 72, 0.36));
   color: inherit;
   padding: 0 2px;
 }
@@ -89,4 +89,28 @@ dialog::backdrop {
     rgba(0, 0, 0, 0) 56%,
     rgba(36, 24, 12, 0.45) 100%
   );
+}
+
+@media print {
+  body {
+    overflow: visible !important;
+    background: #ffffff !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .typo-editor-root {
+    position: static !important;
+    inset: auto !important;
+    display: block !important;
+  }
+  .typo-print-sheet {
+    position: static !important;
+    transform: none !important;
+    width: 100% !important;
+    height: auto !important;
+    box-shadow: none !important;
+    border: none !important;
+    overflow: visible !important;
+  }
 }

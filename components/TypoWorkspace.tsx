@@ -2,7 +2,14 @@
 
 import dynamic from 'next/dynamic';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FolderOpen, LogOut, Volume2, VolumeX } from 'lucide-react';
+import {
+  CheckSquare,
+  FolderOpen,
+  Image as ImageIcon,
+  LogOut,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import { getTypewriterAudio } from '@/lib/audio/typewriterAudio';
 import { renderDocumentToCanvas, renderFoldedFlapCanvas } from '@/lib/documents/paper-canvas';
 import {
@@ -16,10 +23,17 @@ import {
   type DocumentContent,
 } from '@/lib/documents/schema';
 import type { DocumentRecord, PublicProfile, StorageMode } from '@/lib/storage/types';
+import {
+  isValidThemeId,
+  resolveTheme,
+  type ThemeId,
+} from '@/lib/themes/themeConfig';
 import type { PaperScreenRect } from '@/lib/three/active-paper';
 import type { HoverHit } from '@/lib/three/scene-manager';
+import FilesDrawer from './FilesDrawer';
 import ProfileOverlay from './ProfileOverlay';
 import { StampIcon } from './StampIcon';
+import ThemeSwitcher from './ThemeSwitcher';
 import TypewriterEditor from './TypewriterEditor';
 import type { TypewriterRoomHandle } from './TypewriterRoom';
 
@@ -41,16 +55,18 @@ export default function TypoWorkspace() {
 
   const [profiles, setProfiles] = useState<PublicProfile[]>([]);
   const [activeProfile, setActiveProfile] = useState<PublicProfile | null>(null);
+  const [activeThemeId, setActiveThemeId] = useState<ThemeId>('wwii');
+  const [savingTheme, setSavingTheme] = useState(false);
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
   const [storageMode, setStorageMode] = useState<StorageMode | null>(null);
   const [inviteRequired, setInviteRequired] = useState(false);
   const [loadingAuth, setLoadingAuth] = useState(true);
   const [phase, setPhase] = useState<WorkspacePhase>('auth');
   const [hoveredHit, setHoveredHit] = useState<HoverHit>(null);
+  const [filesDrawerOpen, setFilesDrawerOpen] = useState(false);
   const [statusToast, setStatusToast] = useState<string | null>(null);
   const [muted, setMuted] = useState<boolean>(() => audio.isMuted());
 
-  // Active document editing state
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const [activeFileNumber, setActiveFileNumber] = useState<number | null>(null);
   const [activeContent, setActiveContent] = useState<DocumentContent>({
@@ -59,6 +75,8 @@ export default function TypoWorkspace() {
   });
   const [paperRect, setPaperRect] = useState<PaperScreenRect | null>(null);
   const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+
+  const activeTheme = useMemo(() => resolveTheme(activeThemeId), [activeThemeId]);
 
   const latestContentRef = useRef<DocumentContent>(activeContent);
   const activeDocIdRef = useRef<string | null>(null);
@@ -84,7 +102,6 @@ export default function TypoWorkspace() {
     return () => window.clearTimeout(timer);
   }, [statusToast]);
 
-  // Unlock Web Audio on first user interaction
   useEffect(() => {
     const unlockOnce = () => {
       audio.unlock();
@@ -101,9 +118,49 @@ export default function TypoWorkspace() {
 
   const toggleMute = () => {
     audio.unlock();
-    const next = audio.toggleMute();
-    setMuted(next);
+    setMuted(audio.toggleMute());
   };
+
+  const handleSelectTheme = useCallback(
+    async (nextThemeId: ThemeId) => {
+      setActiveThemeId(nextThemeId);
+      audio.setRoomAcoustics(nextThemeId);
+
+      const nextTheme = resolveTheme(nextThemeId);
+      // Keep the 3D active sheet synced with the new theme (including photo filter)
+      if (phase === 'typing' && roomRef.current) {
+        const updatedCanvas = await renderDocumentToCanvas(latestContentRef.current, {
+          theme: nextTheme,
+        });
+        roomRef.current.updateActivePaperTexture(updatedCanvas);
+      }
+
+      if (activeProfile) {
+        setSavingTheme(true);
+        try {
+          const res = await fetch('/api/auth/me', {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ themeId: nextThemeId }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as { profile?: PublicProfile };
+            if (data.profile) {
+              setActiveProfile(data.profile);
+              setProfiles((prev) =>
+                prev.map((p) =>
+                  p.id === data.profile!.id ? { ...p, theme_id: data.profile!.theme_id } : p,
+                ),
+              );
+            }
+          }
+        } finally {
+          setSavingTheme(false);
+        }
+      }
+    },
+    [activeProfile, audio, phase],
+  );
 
   const fetchDocuments = useCallback(async (): Promise<DocumentRecord[]> => {
     try {
@@ -172,7 +229,12 @@ export default function TypoWorkspace() {
             setInviteRequired(mData.inviteRequired);
           }
           if (mData.profile) {
+            const profTheme: ThemeId = isValidThemeId(mData.profile.theme_id)
+              ? mData.profile.theme_id
+              : 'wwii';
             setActiveProfile(mData.profile);
+            setActiveThemeId(profTheme);
+            audio.setRoomAcoustics(profTheme);
             setPhase('desk');
             await fetchDocuments();
           }
@@ -185,7 +247,7 @@ export default function TypoWorkspace() {
     return () => {
       cancelled = true;
     };
-  }, [fetchDocuments]);
+  }, [audio, fetchDocuments]);
 
   const persistDocument = useCallback(
     async (contentToSave: DocumentContent): Promise<DocumentRecord | null> => {
@@ -271,7 +333,6 @@ export default function TypoWorkspace() {
     [activeProfile],
   );
 
-  // Best-effort flush on tab unload so refreshing never loses typed edits
   useEffect(() => {
     const handleUnload = () => {
       if (phase !== 'typing') return;
@@ -335,6 +396,7 @@ export default function TypoWorkspace() {
     audio.unlock();
     setPhase('transitioning');
     setHoveredHit(null);
+    setFilesDrawerOpen(false);
 
     const empty = createEmptyContent();
     latestContentRef.current = empty;
@@ -345,11 +407,11 @@ export default function TypoWorkspace() {
     setActiveContent(empty);
     setSaveStatus('idle');
 
-    const frontCanvas = await renderDocumentToCanvas(empty);
+    const frontCanvas = await renderDocumentToCanvas(empty, { theme: activeTheme });
     const rect = await roomRef.current.openNewPaper(frontCanvas, audio);
     setPaperRect(rect);
     setPhase('typing');
-  }, [audio, phase]);
+  }, [activeTheme, audio, phase]);
 
   const handleReopenDocument = useCallback(
     async (docId: string) => {
@@ -357,6 +419,7 @@ export default function TypoWorkspace() {
       audio.unlock();
       setPhase('transitioning');
       setHoveredHit(null);
+      setFilesDrawerOpen(false);
 
       try {
         const res = await fetch(`/api/documents/${docId}`, { cache: 'no-store' });
@@ -381,12 +444,15 @@ export default function TypoWorkspace() {
         setActiveContent(parsed);
         setSaveStatus('saved');
 
-        const [frontCanvas] = await Promise.all([renderDocumentToCanvas(parsed)]);
-        const flapCanvas = renderFoldedFlapCanvas({
-          fileNumber: doc.file_number,
-          dateStr: formatArchivalDate(doc.updated_at || doc.created_at),
-          firstLine: doc.first_line || doc.title || 'Untitled dispatch',
-        });
+        const frontCanvas = await renderDocumentToCanvas(parsed, { theme: activeTheme });
+        const flapCanvas = renderFoldedFlapCanvas(
+          {
+            fileNumber: doc.file_number,
+            dateStr: formatArchivalDate(doc.updated_at || doc.created_at),
+            firstLine: doc.first_line || doc.title || 'Untitled dispatch',
+          },
+          activeTheme,
+        );
 
         const rect = await roomRef.current.reopenFoldedPaper(
           doc.id,
@@ -401,7 +467,20 @@ export default function TypoWorkspace() {
         setPhase('desk');
       }
     },
-    [audio, phase, showToast],
+    [activeTheme, audio, phase, showToast],
+  );
+
+  const handleDeleteDocument = useCallback(
+    async (docId: string) => {
+      const res = await fetch(`/api/documents/${docId}`, { method: 'DELETE' });
+      if (res.ok) {
+        setDocuments((prev) => prev.filter((d) => d.id !== docId));
+        showToast('Dossier removed from cabinet.');
+      } else {
+        showToast('Could not remove dossier.');
+      }
+    },
+    [showToast],
   );
 
   const handleCloseActiveDocument = useCallback(async () => {
@@ -420,7 +499,6 @@ export default function TypoWorkspace() {
     setPaperRect(null);
 
     if (isEmpty) {
-      // Remove any previously saved empty shell just in case
       if (existingId) {
         await fetch(`/api/documents/${existingId}`, { method: 'DELETE' }).catch(() => {});
         await fetchDocuments();
@@ -435,19 +513,21 @@ export default function TypoWorkspace() {
       return;
     }
 
-    // Non-empty: save immediately, render onto 3D sheet & stamped flap, fold & file onto right pile
     const saved = await persistDocument(content);
     const { firstLine } = extractTitleAndFirstLine(
       content,
       saved?.file_number ?? activeFileNumRef.current ?? undefined,
     );
     const finalFileNum = saved?.file_number ?? activeFileNumRef.current ?? documents.length + 1;
-    const frontCanvas = await renderDocumentToCanvas(content);
-    const flapCanvas = renderFoldedFlapCanvas({
-      fileNumber: finalFileNum,
-      dateStr: formatArchivalDate(saved?.updated_at ?? saved?.created_at),
-      firstLine,
-    });
+    const frontCanvas = await renderDocumentToCanvas(content, { theme: activeTheme });
+    const flapCanvas = renderFoldedFlapCanvas(
+      {
+        fileNumber: finalFileNum,
+        dateStr: formatArchivalDate(saved?.updated_at ?? saved?.created_at),
+        firstLine,
+      },
+      activeTheme,
+    );
 
     await roomRef.current.foldAndFilePaper(frontCanvas, flapCanvas, audio);
     roomRef.current.revealHiddenFiledDoc();
@@ -458,12 +538,15 @@ export default function TypoWorkspace() {
     setSaveStatus('idle');
     setPhase('desk');
     showToast(`${formatFileNumber(finalFileNum)} folded and filed.`);
-  }, [audio, documents.length, fetchDocuments, persistDocument, phase, showToast]);
+  }, [activeTheme, audio, documents.length, fetchDocuments, persistDocument, phase, showToast]);
 
   const handleUnlocked = useCallback(
     async (profile: PublicProfile) => {
       audio.unlock();
+      const profTheme: ThemeId = isValidThemeId(profile.theme_id) ? profile.theme_id : 'wwii';
       setActiveProfile(profile);
+      setActiveThemeId(profTheme);
+      audio.setRoomAcoustics(profTheme);
       setPhase('desk');
       await fetchDocuments();
       showToast(`Desk unlocked for ${profile.display_name}.`);
@@ -474,8 +557,11 @@ export default function TypoWorkspace() {
   const handleProfileCreated = useCallback(
     async (profile: PublicProfile) => {
       audio.unlock();
+      const profTheme: ThemeId = isValidThemeId(profile.theme_id) ? profile.theme_id : 'wwii';
       await refreshProfiles();
       setActiveProfile(profile);
+      setActiveThemeId(profTheme);
+      audio.setRoomAcoustics(profTheme);
       setDocuments([]);
       setPhase('desk');
       showToast(`New desk assigned to ${profile.display_name}.`);
@@ -487,16 +573,19 @@ export default function TypoWorkspace() {
     if (phase === 'typing') {
       await handleCloseActiveDocument();
     }
+    setFilesDrawerOpen(false);
     try {
       await fetch('/api/auth/logout', { method: 'POST' });
     } finally {
       setActiveProfile(null);
+      setActiveThemeId('wwii');
+      audio.setRoomAcoustics('wwii');
       setDocuments([]);
       setHoveredHit(null);
       setPhase('auth');
       void refreshProfiles();
     }
-  }, [handleCloseActiveDocument, phase, refreshProfiles]);
+  }, [audio, handleCloseActiveDocument, phase, refreshProfiles]);
 
   const handleSelectHit = useCallback(
     (hit: Exclude<HoverHit, null>) => {
@@ -515,30 +604,49 @@ export default function TypoWorkspace() {
 
   return (
     <main className="relative h-screen w-screen overflow-hidden">
-      {/* Live 3D WWII Room immediately rendered on load */}
-      <TypewriterRoom
-        ref={roomRef}
-        cameraMode={cameraMode}
-        documents={documents}
-        onHoverHit={setHoveredHit}
-        onSelectHit={handleSelectHit}
-        onPaperRectChange={(rect) => {
-          if (phase === 'typing') setPaperRect(rect);
-        }}
-      />
+      <div className="no-print">
+        <TypewriterRoom
+          ref={roomRef}
+          cameraMode={cameraMode}
+          documents={documents}
+          theme={activeTheme}
+          onHoverHit={setHoveredHit}
+          onSelectHit={handleSelectHit}
+          onPaperRectChange={(rect) => {
+            if (phase === 'typing') setPaperRect(rect);
+          }}
+        />
+      </div>
 
       {/* Top HUD */}
-      <div className="pointer-events-none fixed inset-x-0 top-0 z-30 flex items-start justify-between p-4 sm:p-5">
+      <div className="no-print pointer-events-none fixed inset-x-0 top-0 z-30 flex items-start justify-between p-4 sm:p-5">
         <div className="flex flex-col items-start gap-2">
           {phase !== 'typing' && storageMode === 'local' && (
-            <span className="pointer-events-auto inline-flex items-center gap-1.5 border border-[#c89b3c]/35 bg-[#15110d]/75 px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.2em] text-[#dec077] backdrop-blur-sm">
-              <span className="h-1.5 w-1.5 rounded-full bg-[#c89b3c]" />
+            <span
+              className="pointer-events-auto inline-flex items-center gap-1.5 border px-2.5 py-1 font-mono text-[10px] uppercase tracking-[0.2em] backdrop-blur-sm transition-colors duration-500"
+              style={{
+                backgroundColor: activeTheme.hudBg,
+                borderColor: activeTheme.hudBorder,
+                color: activeTheme.hudAccent,
+              }}
+            >
+              <span
+                className="h-1.5 w-1.5 rounded-full"
+                style={{ backgroundColor: activeTheme.hudAccent }}
+              />
               Local Mode
             </span>
           )}
 
           {activeProfile && phase === 'desk' && (
-            <div className="pointer-events-auto flex items-center gap-2.5 border border-[#c89b3c]/25 bg-[#15110d]/72 px-3 py-1.5 backdrop-blur-sm">
+            <div
+              className="pointer-events-auto flex items-center gap-2.5 border px-3 py-1.5 backdrop-blur-sm transition-colors duration-500"
+              style={{
+                backgroundColor: activeTheme.hudBg,
+                borderColor: activeTheme.hudBorder,
+                color: activeTheme.hudText,
+              }}
+            >
               <span
                 className="flex h-6 w-6 items-center justify-center rounded-full border"
                 style={{
@@ -548,73 +656,168 @@ export default function TypoWorkspace() {
               >
                 <StampIcon stamp={activeProfile.avatar_stamp} className="h-3.5 w-3.5" />
               </span>
-              <span className="font-display text-sm tracking-wide text-[#f0e4ca]">
+              <span className="font-display text-sm tracking-wide">
                 {activeProfile.display_name}
               </span>
-              <span className="border-l border-[#c89b3c]/20 pl-2.5 font-mono text-[10px] uppercase tracking-wider text-[#b3a487]">
+              <span
+                className="border-l pl-2.5 font-mono text-[10px] uppercase tracking-wider"
+                style={{ borderColor: activeTheme.hudBorder, color: activeTheme.hudMuted }}
+              >
                 {documents.length} {documents.length === 1 ? 'File' : 'Files'}
               </span>
             </div>
           )}
         </div>
 
-        <div className="pointer-events-auto flex items-center gap-2">
+        <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-2">
+          {activeProfile && (
+            <ThemeSwitcher
+              activeTheme={activeTheme}
+              onSelectTheme={(id) => void handleSelectTheme(id)}
+              saving={savingTheme}
+            />
+          )}
+
+          {activeProfile && phase === 'desk' && (
+            <button
+              type="button"
+              onClick={() => setFilesDrawerOpen(true)}
+              className="inline-flex h-8 items-center gap-1.5 border px-3 font-mono text-[11px] uppercase tracking-[0.16em] backdrop-blur-sm transition hover:brightness-115"
+              style={{
+                backgroundColor: activeTheme.hudBg,
+                borderColor: activeTheme.hudBorder,
+                color: activeTheme.hudText,
+              }}
+            >
+              <FolderOpen className="h-3.5 w-3.5" style={{ color: activeTheme.hudAccent }} />
+              Files
+            </button>
+          )}
+
           <button
             type="button"
             onClick={toggleMute}
             aria-label={muted ? 'Unmute typewriter audio' : 'Mute typewriter audio'}
             aria-pressed={muted}
             title={muted ? 'Unmute audio' : 'Mute audio'}
-            className="inline-flex h-8 w-8 items-center justify-center border border-[#c89b3c]/35 bg-[#15110d]/75 text-[#e8dcc2] backdrop-blur-sm transition hover:border-[#c89b3c] hover:bg-[#221b14]"
+            className="inline-flex h-8 w-8 items-center justify-center border backdrop-blur-sm transition hover:brightness-115"
+            style={{
+              backgroundColor: activeTheme.hudBg,
+              borderColor: activeTheme.hudBorder,
+              color: muted ? activeTheme.hudMuted : activeTheme.hudAccent,
+            }}
           >
-            {muted ? (
-              <VolumeX className="h-3.5 w-3.5 text-[#a99878]" />
-            ) : (
-              <Volume2 className="h-3.5 w-3.5 text-[#c89b3c]" />
-            )}
+            {muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
           </button>
 
           {activeProfile && phase === 'desk' && (
             <button
               type="button"
               onClick={handleSwitchDesk}
-              className="inline-flex items-center gap-1.5 border border-[#c89b3c]/35 bg-[#15110d]/75 px-3 py-1.5 font-mono text-[11px] uppercase tracking-[0.18em] text-[#e8dcc2] backdrop-blur-sm transition hover:border-[#c89b3c] hover:bg-[#221b14]"
+              className="inline-flex h-8 items-center gap-1.5 border px-3 font-mono text-[11px] uppercase tracking-[0.16em] backdrop-blur-sm transition hover:brightness-115"
+              style={{
+                backgroundColor: activeTheme.hudBg,
+                borderColor: activeTheme.hudBorder,
+                color: activeTheme.hudText,
+              }}
             >
-              <LogOut className="h-3.5 w-3.5 text-[#c89b3c]" />
+              <LogOut className="h-3.5 w-3.5" style={{ color: activeTheme.hudAccent }} />
               Switch Desk
             </button>
           )}
         </div>
       </div>
 
-      {/* Hover hint for interactive 3D paper stacks when at desk */}
+      {/* Enriched Hover Preview Tag over Interactive 3D Paper Stacks */}
       {activeProfile && phase === 'desk' && hoveredHit && (
-        <div className="pointer-events-none fixed left-1/2 top-16 z-20 -translate-x-1/2 border border-[#c89b3c]/35 bg-[#14100c]/85 px-3 py-1 font-mono text-[10px] uppercase tracking-[0.2em] text-[#edd59c] backdrop-blur-sm">
+        <div
+          className="no-print pointer-events-none fixed left-1/2 top-16 z-20 max-w-xs -translate-x-1/2 border px-3.5 py-2 backdrop-blur-md shadow-xl transition-colors duration-300"
+          style={{
+            backgroundColor: activeTheme.hudBg,
+            borderColor: activeTheme.hudBorder,
+            color: activeTheme.hudText,
+          }}
+        >
           {hoveredHit.kind === 'blank-stack' ? (
-            'Blank Sheets — Click to Load New Sheet'
+            <p className="font-mono text-[10px] uppercase tracking-[0.2em]">
+              Blank Sheets — Click to Load New Sheet
+            </p>
           ) : (
-            <span className="inline-flex items-center gap-1.5">
-              <FolderOpen className="h-3 w-3" />
-              {formatFileNumber(hoveredHit.fileNumber)} — {hoveredHit.title}
-            </span>
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-3 font-mono text-[10px]">
+                <span className="font-semibold" style={{ color: activeTheme.hudAccent }}>
+                  {formatFileNumber(hoveredHit.fileNumber)}
+                </span>
+                <span style={{ color: activeTheme.hudMuted }}>{hoveredHit.dateStr}</span>
+              </div>
+              <p className="line-clamp-1 font-display text-sm">{hoveredHit.title}</p>
+              {hoveredHit.firstLine && hoveredHit.firstLine !== hoveredHit.title && (
+                <p
+                  className="line-clamp-1 font-mono text-[10px]"
+                  style={{ color: activeTheme.hudMuted }}
+                >
+                  {hoveredHit.firstLine}
+                </p>
+              )}
+              {(hoveredHit.hasPhotos || hoveredHit.hasChecklists) && (
+                <div className="flex items-center gap-2 pt-0.5 font-mono text-[9px] uppercase tracking-wider">
+                  {hoveredHit.hasChecklists && (
+                    <span
+                      className="inline-flex items-center gap-1 border px-1.5 py-0.5"
+                      style={{ borderColor: activeTheme.hudBorder }}
+                    >
+                      <CheckSquare className="h-2.5 w-2.5" /> Checklist
+                    </span>
+                  )}
+                  {hoveredHit.hasPhotos && (
+                    <span
+                      className="inline-flex items-center gap-1 border px-1.5 py-0.5"
+                      style={{ borderColor: activeTheme.hudBorder }}
+                    >
+                      <ImageIcon className="h-2.5 w-2.5" /> Photo
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
           )}
         </div>
       )}
 
       {/* Active Desk Primary Action */}
       {activeProfile && phase === 'desk' && (
-        <div className="pointer-events-none fixed inset-x-0 bottom-6 z-20 flex flex-col items-center gap-2 px-4">
+        <div className="no-print pointer-events-none fixed inset-x-0 bottom-6 z-20 flex flex-col items-center gap-2 px-4">
           <button
             type="button"
             onClick={() => void handleOpenNewPaper()}
-            className="pointer-events-auto inline-flex items-center gap-2 border border-[#c89b3c]/65 bg-[#17130e]/82 px-5 py-2.5 font-mono text-xs uppercase tracking-[0.22em] text-[#f3dca2] shadow-[0_10px_30px_rgba(0,0,0,0.55)] backdrop-blur-md transition hover:-translate-y-0.5 hover:border-[#e6bf69] hover:bg-[#241d15]/90"
+            className="pointer-events-auto inline-flex items-center gap-2 border px-5 py-2.5 font-mono text-xs uppercase tracking-[0.22em] shadow-[0_10px_30px_rgba(0,0,0,0.4)] backdrop-blur-md transition hover:-translate-y-0.5 hover:brightness-115"
+            style={{
+              backgroundColor: activeTheme.hudBg,
+              borderColor: activeTheme.hudAccent,
+              color: activeTheme.hudText,
+            }}
           >
             + Start new document
           </button>
-          <span className="font-mono text-[10px] uppercase tracking-[0.22em] text-[#b4a485]/70">
-            Drag to orbit · Scroll to zoom · Click stacks to load or reopen
+          <span
+            className="font-mono text-[10px] uppercase tracking-[0.22em]"
+            style={{ color: activeTheme.hudMuted }}
+          >
+            Drag to orbit · Scroll to zoom · Click stacks or Files drawer
           </span>
         </div>
+      )}
+
+      {/* Quick Files Drawer ("Index Cabinet") */}
+      {activeProfile && (
+        <FilesDrawer
+          open={filesDrawerOpen}
+          documents={documents}
+          theme={activeTheme}
+          onClose={() => setFilesDrawerOpen(false)}
+          onSelectDocument={(id) => void handleReopenDocument(id)}
+          onDeleteDocument={handleDeleteDocument}
+        />
       )}
 
       {/* Hybrid Synchronized Rich Typewriter Editor */}
@@ -625,6 +828,8 @@ export default function TypoWorkspace() {
           fileNumber={activeFileNumber}
           paperRect={paperRect}
           saveStatus={saveStatus}
+          storageMode={storageMode}
+          theme={activeTheme}
           audio={audio}
           onContentChange={handleContentChange}
           onCloseRequest={() => void handleCloseActiveDocument()}
@@ -640,7 +845,12 @@ export default function TypoWorkspace() {
         <div
           role="status"
           aria-live="polite"
-          className="pointer-events-none fixed bottom-24 left-1/2 z-40 -translate-x-1/2 border border-[#c89b3c]/45 bg-[#16120e]/92 px-4 py-2 font-mono text-xs text-[#f0e4ca] shadow-xl backdrop-blur-md"
+          className="no-print pointer-events-none fixed bottom-24 left-1/2 z-40 -translate-x-1/2 border px-4 py-2 font-mono text-xs shadow-xl backdrop-blur-md"
+          style={{
+            backgroundColor: activeTheme.hudBg,
+            borderColor: activeTheme.hudBorder,
+            color: activeTheme.hudText,
+          }}
         >
           {statusToast}
         </div>

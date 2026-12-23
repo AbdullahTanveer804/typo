@@ -87,9 +87,16 @@ export class LocalStorageRepository implements StorageRepository {
 
   async listProfiles(): Promise<PublicProfile[]> {
     const db = await this.readDb();
+    const counts = new Map<string, number>();
+    for (const doc of db.documents) {
+      counts.set(doc.profile_id, (counts.get(doc.profile_id) ?? 0) + 1);
+    }
     return [...db.profiles]
       .sort((a, b) => a.created_at.localeCompare(b.created_at))
-      .map(stripSensitive);
+      .map((profile) => ({
+        ...stripSensitive(profile),
+        document_count: counts.get(profile.id) ?? 0,
+      }));
   }
 
   async getProfileById(id: string): Promise<ProfileRecord | null> {
@@ -115,7 +122,17 @@ export class LocalStorageRepository implements StorageRepository {
         created_at: new Date().toISOString(),
       };
       db.profiles.push(record);
-      return stripSensitive(record);
+      return { ...stripSensitive(record), document_count: 0 };
+    });
+  }
+
+  async updateProfileTheme(profileId: string, themeId: string): Promise<PublicProfile | null> {
+    return this.mutate((db) => {
+      const profile = db.profiles.find((p) => p.id === profileId);
+      if (!profile) return null;
+      profile.theme_id = themeId;
+      const docCount = db.documents.filter((d) => d.profile_id === profileId).length;
+      return { ...stripSensitive(profile), document_count: docCount };
     });
   }
 

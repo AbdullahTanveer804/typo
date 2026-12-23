@@ -2,6 +2,7 @@ import gsap from 'gsap';
 import * as THREE from 'three';
 import type { TypewriterAudioEngine } from '@/lib/audio/typewriterAudio';
 import type { DocumentRecord } from '@/lib/storage/types';
+import type { ThemeConfig } from '@/lib/themes/themeConfig';
 import { ActivePaperRig, type PaperScreenRect } from './active-paper';
 import { buildWW2Room, DESK_TOP_Y, type HoverHit, type RoomRig } from './room';
 
@@ -240,8 +241,32 @@ export class SceneManager {
     this.activeTimeline = tl;
   }
 
-  public setDocuments(docs: DocumentRecord[]): void {
-    this.room.updateFiledDocuments(docs);
+  public setDocuments(docs: DocumentRecord[], theme?: ThemeConfig): void {
+    this.room.updateFiledDocuments(docs, theme);
+  }
+
+  public setTheme(theme: ThemeConfig, immediate = false): void {
+    const bg = this.scene.background as THREE.Color;
+    const targetBg = new THREE.Color(theme.backgroundHex);
+    const fog = this.scene.fog as THREE.FogExp2;
+    const targetFog = new THREE.Color(theme.fogHex);
+    const targetTorch = new THREE.Color(theme.torchColor);
+
+    if (immediate) {
+      bg.copy(targetBg);
+      fog.color.copy(targetFog);
+      fog.density = theme.fogDensity;
+      this.torchLight.color.copy(targetTorch);
+      this.torchLight.intensity = theme.torchIntensity;
+    } else {
+      gsap.to(bg, { r: targetBg.r, g: targetBg.g, b: targetBg.b, duration: 0.95, ease: 'power2.inOut' });
+      gsap.to(fog.color, { r: targetFog.r, g: targetFog.g, b: targetFog.b, duration: 0.95, ease: 'power2.inOut' });
+      gsap.to(fog, { density: theme.fogDensity, duration: 0.95, ease: 'power2.inOut' });
+      gsap.to(this.torchLight.color, { r: targetTorch.r, g: targetTorch.g, b: targetTorch.b, duration: 0.95, ease: 'power2.inOut' });
+      gsap.to(this.torchLight, { intensity: theme.torchIntensity, duration: 0.95, ease: 'power2.inOut' });
+    }
+
+    this.room.applyTheme(theme, immediate);
   }
 
   public getPaperScreenRect(): PaperScreenRect | null {
@@ -864,6 +889,10 @@ export class SceneManager {
         documentId: obj.userData.documentId,
         fileNumber: (obj.userData.fileNumber as number | undefined) ?? 1,
         title: (obj.userData.title as string | undefined) ?? 'Untitled',
+        firstLine: (obj.userData.firstLine as string | undefined) ?? '',
+        dateStr: (obj.userData.dateStr as string | undefined) ?? '',
+        hasPhotos: Boolean(obj.userData.hasPhotos),
+        hasChecklists: Boolean(obj.userData.hasChecklists),
       };
     }
     return null;

@@ -11,9 +11,11 @@
  * - Soft algorithmic ConvolverNode room reverb (ready for per-theme acoustics in Milestone 3)
  */
 
+import { resolveTheme, type ThemeId } from '@/lib/themes/themeConfig';
+
 const MUTE_STORAGE_KEY = 'typo:muted';
 
-export type RoomAcousticsPreset = 'wwii' | 'room';
+export type RoomAcousticsPreset = ThemeId;
 
 export class TypewriterAudioEngine {
   private ctx: AudioContext | null = null;
@@ -99,8 +101,11 @@ export class TypewriterAudioEngine {
 
   public setRoomAcoustics(preset: RoomAcousticsPreset): void {
     this.acousticsPreset = preset;
-    if (this.ctx && this.convolver) {
+    if (this.ctx && this.convolver && this.wetGain && this.dryGain) {
+      const theme = resolveTheme(preset);
       this.convolver.buffer = this.createImpulseResponse(this.ctx, preset);
+      this.wetGain.gain.setTargetAtTime(theme.wetGain, this.ctx.currentTime, 0.08);
+      this.dryGain.gain.setTargetAtTime(theme.dryGain, this.ctx.currentTime, 0.08);
     }
   }
 
@@ -140,8 +145,9 @@ export class TypewriterAudioEngine {
     ctx: AudioContext,
     preset: RoomAcousticsPreset,
   ): AudioBuffer {
-    const duration = preset === 'wwii' ? 0.48 : 0.32;
-    const decay = preset === 'wwii' ? 3.8 : 4.6;
+    const theme = resolveTheme(preset);
+    const duration = theme.reverbDuration;
+    const decay = theme.reverbDecay;
     const length = Math.floor(ctx.sampleRate * duration);
     const ir = ctx.createBuffer(2, length, ctx.sampleRate);
     for (let ch = 0; ch < 2; ch++) {

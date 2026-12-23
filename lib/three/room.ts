@@ -1,9 +1,16 @@
 import gsap from 'gsap';
 import * as THREE from 'three';
 import type { DocumentRecord } from '@/lib/storage/types';
-import { formatArchivalDate } from '@/lib/documents/schema';
+import { formatArchivalDate, inspectDocumentFeatures } from '@/lib/documents/schema';
 import { renderFoldedFlapCanvas } from '@/lib/documents/paper-canvas';
+import { resolveTheme, type ThemeConfig, type ThemeId } from '@/lib/themes/themeConfig';
 import { buildAnalogClock, type WallClockRig } from './clock';
+import {
+  buildBotanicalProps,
+  buildCyberProps,
+  buildDaylightProps,
+  buildMahoganyProps,
+} from './theme-props';
 import {
   createClassifiedFolderTexture,
   createCorkboardMapTexture,
@@ -18,7 +25,16 @@ export const DESK_TOP_Y = 0.78;
 
 export type HoverHit =
   | { kind: 'blank-stack' }
-  | { kind: 'filed-doc'; documentId: string; fileNumber: number; title: string }
+  | {
+      kind: 'filed-doc';
+      documentId: string;
+      fileNumber: number;
+      title: string;
+      firstLine: string;
+      dateStr: string;
+      hasPhotos: boolean;
+      hasChecklists: boolean;
+    }
   | null;
 
 export interface RoomRig {
@@ -28,32 +44,39 @@ export interface RoomRig {
   lampPivot: THREE.Group;
   blankStackGroup: THREE.Group;
   filedStackGroup: THREE.Group;
-  updateFiledDocuments: (docs: DocumentRecord[]) => void;
+  updateFiledDocuments: (docs: DocumentRecord[], theme?: ThemeConfig) => void;
   setHoverHit: (hit: HoverHit) => void;
   getBlankStackTopWorldPos: () => THREE.Vector3;
   getFiledDocWorldPos: (docId?: string) => THREE.Vector3;
   setFiledDocHidden: (docId: string | null) => void;
   setRoomFocusDim: (dimmed: boolean) => void;
+  applyTheme: (theme: ThemeConfig, immediate?: boolean) => void;
   interactiveRoots: THREE.Object3D[];
+}
+
+interface TaggedDocMeta {
+  documentId: string;
+  fileNumber: number;
+  title: string;
+  firstLine: string;
+  dateStr: string;
+  hasPhotos: boolean;
+  hasChecklists: boolean;
 }
 
 function tagInteractive(
   obj: THREE.Object3D,
   id: 'blank-stack' | 'filed-doc',
-  meta?: { documentId: string; fileNumber: number; title: string },
+  meta?: TaggedDocMeta,
 ) {
   obj.userData.interactive = id;
   if (meta) {
-    obj.userData.documentId = meta.documentId;
-    obj.userData.fileNumber = meta.fileNumber;
-    obj.userData.title = meta.title;
+    Object.assign(obj.userData, meta);
   }
   obj.traverse((child) => {
     child.userData.interactive = id;
     if (meta) {
-      child.userData.documentId = meta.documentId;
-      child.userData.fileNumber = meta.fileNumber;
-      child.userData.title = meta.title;
+      Object.assign(child.userData, meta);
     }
   });
 }
@@ -296,23 +319,25 @@ export function buildWW2Room(): RoomRig {
   const roomH = 3.2;
   const roomD = 6.4;
 
+  const floorMat = new THREE.MeshStandardMaterial({
+    map: floorWood.map,
+    bumpMap: floorWood.bumpMap,
+    bumpScale: 0.01,
+    roughness: 0.82,
+    metalness: 0.04,
+  });
   const floor = new THREE.Mesh(
     new THREE.PlaneGeometry(roomW, roomD),
-    new THREE.MeshStandardMaterial({
-      map: floorWood.map,
-      bumpMap: floorWood.bumpMap,
-      bumpScale: 0.01,
-      roughness: 0.82,
-      metalness: 0.04,
-    }),
+    floorMat,
   );
   floor.rotation.x = -Math.PI / 2;
   floor.receiveShadow = true;
   group.add(floor);
 
+  const ceilingMat = new THREE.MeshStandardMaterial({ color: 0x1c1c18, roughness: 0.95 });
   const ceiling = new THREE.Mesh(
     new THREE.PlaneGeometry(roomW, roomD),
-    new THREE.MeshStandardMaterial({ color: 0x1c1c18, roughness: 0.95 }),
+    ceilingMat,
   );
   ceiling.rotation.x = Math.PI / 2;
   ceiling.position.y = roomH;
@@ -422,13 +447,14 @@ export function buildWW2Room(): RoomRig {
   }
 
   // Dark green felt/leather desk blotter pad
+  const blotterMat = new THREE.MeshStandardMaterial({
+    color: 0x263327,
+    roughness: 0.94,
+    metalness: 0.02,
+  });
   const blotter = new THREE.Mesh(
     new THREE.BoxGeometry(0.84, 0.005, 0.56),
-    new THREE.MeshStandardMaterial({
-      color: 0x263327,
-      roughness: 0.94,
-      metalness: 0.02,
-    }),
+    blotterMat,
   );
   blotter.position.set(0, DESK_TOP_Y + 0.0025, 0.04);
   blotter.receiveShadow = true;
@@ -542,9 +568,10 @@ export function buildWW2Room(): RoomRig {
     hoveredDocId = null;
   };
 
-  const updateFiledDocuments = (docs: DocumentRecord[]) => {
+  const updateFiledDocuments = (docs: DocumentRecord[], theme?: ThemeConfig) => {
     disposeDynamicFiles();
 
+    const activeTheme = theme ?? currentTheme;
     // Sort oldest at bottom -> newest on top
     const ordered = [...docs].sort((a, b) => a.file_number - b.file_number);
     const slice = ordered.slice(-18);
@@ -556,7 +583,7 @@ export function buildWW2Room(): RoomRig {
           color: 0x2a2117,
           roughness: 0.95,
           transparent: true,
-          opacity: 0.65,
+          opacity: 0.55,
         }),
       );
       emptyCard.position.y = 0.013;
@@ -565,11 +592,17 @@ export function buildWW2Room(): RoomRig {
     }
 
     slice.forEach((doc, i) => {
-      const flapCanvas = renderFoldedFlapCanvas({
-        fileNumber: doc.file_number,
-        dateStr: formatArchivalDate(doc.updated_at || doc.created_at),
-        firstLine: doc.first_line || doc.title || 'Untitled dispatch',
-      });
+      const dateStr = formatArchivalDate(doc.updated_at || doc.created_at);
+      const firstLine = doc.first_line || doc.title || 'Untitled dispatch';
+      const features = inspectDocumentFeatures(doc.content_json);
+      const flapCanvas = renderFoldedFlapCanvas(
+        {
+          fileNumber: doc.file_number,
+          dateStr,
+          firstLine,
+        },
+        activeTheme,
+      );
       const flapTex = new THREE.CanvasTexture(flapCanvas);
       flapTex.colorSpace = THREE.SRGBColorSpace;
       flapTex.anisotropy = 4;
@@ -580,13 +613,12 @@ export function buildWW2Room(): RoomRig {
         map: flapTex,
         roughness: 0.84,
         metalness: 0.02,
-        emissive: new THREE.Color(0xdcb466),
+        emissive: new THREE.Color(activeTheme.hudAccent),
         emissiveIntensity: 0,
       });
 
       const isTop = i === slice.length - 1;
       const baseY = 0.018 + i * 0.0135;
-      // Tri-folded letter proportions: wide & roughly 1/3 height
       const folder = new THREE.Mesh(
         new THREE.BoxGeometry(0.265, 0.0115, 0.145),
         mat,
@@ -605,6 +637,10 @@ export function buildWW2Room(): RoomRig {
         documentId: doc.id,
         fileNumber: doc.file_number,
         title: doc.title,
+        firstLine,
+        dateStr,
+        hasPhotos: features.hasPhotos,
+        hasChecklists: features.hasChecklists,
       });
 
       foldedDocMeshes.set(doc.id, folder);
@@ -612,36 +648,10 @@ export function buildWW2Room(): RoomRig {
     });
   };
 
-  updateFiledDocuments([]);
+  let currentTheme: ThemeConfig = resolveTheme('wwii');
+  let isDimmed = false;
 
-  // --- Desk props: Rotary phone, chipped mug, stamped secret manila folder ---
-  const phone = buildRotaryPhone();
-  phone.position.set(-0.68, DESK_TOP_Y, -0.25);
-  phone.rotation.y = 0.42;
-  group.add(phone);
-
-  const mug = buildChippedMug();
-  mug.position.set(0.68, DESK_TOP_Y, -0.24);
-  mug.rotation.y = -0.8;
-  group.add(mug);
-
-  // Stamped SECRET manila folder lying diagonally near back-right
-  const secretFolderTex = createClassifiedFolderTexture('TOP SECRET', 14);
-  const deskFolder = new THREE.Mesh(
-    new THREE.BoxGeometry(0.28, 0.009, 0.21),
-    new THREE.MeshStandardMaterial({
-      map: secretFolderTex,
-      roughness: 0.85,
-      metalness: 0.02,
-    }),
-  );
-  deskFolder.position.set(0.32, DESK_TOP_Y + 0.0045, -0.32);
-  deskFolder.rotation.y = -0.32;
-  deskFolder.castShadow = true;
-  deskFolder.receiveShadow = true;
-  group.add(deskFolder);
-
-  // Wooden desk chair pushed slightly back (grounds the room silhouette)
+  // --- Shared Chair (always present) ---
   const chairGroup = new THREE.Group();
   chairGroup.position.set(0, 0, 0.86);
   const seat = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.045, 0.46), wainscotMat);
@@ -668,32 +678,58 @@ export function buildWW2Room(): RoomRig {
   }
   group.add(chairGroup);
 
-  // --- Back wall props: Corkboard map with red pins & string + Functional analog clock ---
+  // Functional analog wall clock (continuous across all themes)
+  const clock = buildAnalogClock();
+  clock.group.position.set(1.18, 1.98, -roomD / 2 + 0.055);
+  group.add(clock.group);
+
+  // --- WWII Theme Props Group ---
+  const wwiiProps = new THREE.Group();
+  wwiiProps.name = 'theme-props-wwii';
+  group.add(wwiiProps);
+
+  const phone = buildRotaryPhone();
+  phone.position.set(-0.68, DESK_TOP_Y, -0.25);
+  phone.rotation.y = 0.42;
+  wwiiProps.add(phone);
+
+  const mug = buildChippedMug();
+  mug.position.set(0.68, DESK_TOP_Y, -0.24);
+  mug.rotation.y = -0.8;
+  wwiiProps.add(mug);
+
+  const secretFolderTex = createClassifiedFolderTexture('TOP SECRET', 14);
+  const deskFolder = new THREE.Mesh(
+    new THREE.BoxGeometry(0.28, 0.009, 0.21),
+    new THREE.MeshStandardMaterial({
+      map: secretFolderTex,
+      roughness: 0.85,
+      metalness: 0.02,
+    }),
+  );
+  deskFolder.position.set(0.32, DESK_TOP_Y + 0.0045, -0.32);
+  deskFolder.rotation.y = -0.32;
+  deskFolder.castShadow = true;
+  deskFolder.receiveShadow = true;
+  wwiiProps.add(deskFolder);
+
   const corkGroup = new THREE.Group();
   corkGroup.position.set(-0.55, 1.82, -roomD / 2 + 0.035);
-  group.add(corkGroup);
+  wwiiProps.add(corkGroup);
 
-  const corkFrame = new THREE.Mesh(
-    new THREE.BoxGeometry(1.96, 1.24, 0.05),
-    wainscotMat,
-  );
+  const corkFrame = new THREE.Mesh(new THREE.BoxGeometry(1.96, 1.24, 0.05), wainscotMat);
   corkFrame.castShadow = true;
   corkGroup.add(corkFrame);
 
   const corkTex = createCorkboardMapTexture();
   const corkSurface = new THREE.Mesh(
     new THREE.PlaneGeometry(1.84, 1.12),
-    new THREE.MeshStandardMaterial({
-      map: corkTex,
-      roughness: 0.9,
-      metalness: 0.02,
-    }),
+    new THREE.MeshStandardMaterial({ map: corkTex, roughness: 0.9, metalness: 0.02 }),
   );
   corkSurface.position.z = 0.028;
   corkSurface.receiveShadow = true;
   corkGroup.add(corkSurface);
 
-  // Red pushpins & connecting string lines
   const pinPositions = [
     new THREE.Vector3(-0.42, 0.12, 0.038),
     new THREE.Vector3(-0.08, 0.24, 0.038),
@@ -701,11 +737,7 @@ export function buildWW2Room(): RoomRig {
     new THREE.Vector3(0.45, -0.05, 0.038),
     new THREE.Vector3(-0.2, -0.18, 0.038),
   ];
-  const pinMat = new THREE.MeshStandardMaterial({
-    color: 0xb92b27,
-    roughness: 0.35,
-    metalness: 0.15,
-  });
+  const pinMat = new THREE.MeshStandardMaterial({ color: 0xb92b27, roughness: 0.35, metalness: 0.15 });
   const pinGeo = new THREE.SphereGeometry(0.017, 10, 10);
   for (const pp of pinPositions) {
     const pin = new THREE.Mesh(pinGeo, pinMat);
@@ -713,59 +745,61 @@ export function buildWW2Room(): RoomRig {
     corkGroup.add(pin);
   }
   const stringGeo = new THREE.BufferGeometry().setFromPoints([
-    pinPositions[0],
-    pinPositions[1],
-    pinPositions[1],
-    pinPositions[2],
-    pinPositions[1],
-    pinPositions[3],
-    pinPositions[0],
-    pinPositions[4],
-    pinPositions[4],
-    pinPositions[3],
+    pinPositions[0], pinPositions[1],
+    pinPositions[1], pinPositions[2],
+    pinPositions[1], pinPositions[3],
+    pinPositions[0], pinPositions[4],
+    pinPositions[4], pinPositions[3],
   ]);
-  const stringLine = new THREE.LineSegments(
-    stringGeo,
-    new THREE.LineBasicMaterial({ color: 0xb82e2a }),
-  );
-  corkGroup.add(stringLine);
+  corkGroup.add(new THREE.LineSegments(stringGeo, new THREE.LineBasicMaterial({ color: 0xb82e2a })));
 
-  // Functional analog wall clock (prominently visible on back wall)
-  const clock = buildAnalogClock();
-  clock.group.position.set(1.18, 1.98, -roomD / 2 + 0.055);
-  group.add(clock.group);
-
-  // --- Surrounding olive-drab metal filing cabinets ---
   const cabLeft1 = buildFilingCabinet(oliveMat, brassMat);
   cabLeft1.position.set(-2.45, 0, -2.55);
-  group.add(cabLeft1);
+  wwiiProps.add(cabLeft1);
 
   const cabLeft2 = buildFilingCabinet(oliveMat, brassMat);
   cabLeft2.position.set(-1.82, 0, -2.55);
-  group.add(cabLeft2);
+  wwiiProps.add(cabLeft2);
 
-  // Manila folder resting on top of filing cabinet
   const cabFolder = new THREE.Mesh(
     new THREE.BoxGeometry(0.32, 0.04, 0.24),
-    new THREE.MeshStandardMaterial({
-      map: createClassifiedFolderTexture('RESTRICTED', 7),
-      roughness: 0.85,
-    }),
+    new THREE.MeshStandardMaterial({ map: createClassifiedFolderTexture('RESTRICTED', 7), roughness: 0.85 }),
   );
   cabFolder.position.set(-2.42, 1.4, -2.52);
   cabFolder.rotation.y = 0.22;
   cabFolder.castShadow = true;
-  group.add(cabFolder);
+  wwiiProps.add(cabFolder);
 
   const cabRight1 = buildFilingCabinet(oliveMat, brassMat);
   cabRight1.position.set(2.45, 0, -2.35);
   cabRight1.rotation.y = -0.18;
-  group.add(cabRight1);
+  wwiiProps.add(cabRight1);
 
   const cabSide = buildFilingCabinet(oliveMat, brassMat);
   cabSide.position.set(-3.18, 0, -0.35);
   cabSide.rotation.y = Math.PI / 2;
-  group.add(cabSide);
+  wwiiProps.add(cabSide);
+
+  // --- Additional 4 Theme Prop Groups ---
+  const botanicalProps = buildBotanicalProps(DESK_TOP_Y, roomD);
+  const cyberProps = buildCyberProps(DESK_TOP_Y, roomD);
+  const mahoganyProps = buildMahoganyProps(DESK_TOP_Y, roomD);
+  const daylightProps = buildDaylightProps(DESK_TOP_Y, roomD);
+
+  const themePropGroups: Record<ThemeId, THREE.Group> = {
+    wwii: wwiiProps,
+    botanical: botanicalProps,
+    cyber: cyberProps,
+    mahogany: mahoganyProps,
+    daylight: daylightProps,
+  };
+
+  for (const [id, pg] of Object.entries(themePropGroups) as Array<[ThemeId, THREE.Group]>) {
+    pg.visible = id === 'wwii';
+    if (id !== 'wwii') group.add(pg);
+  }
+
+  updateFiledDocuments([]);
 
   // --- Hanging shaded overhead lamp (sways gently) ---
   const lampPivot = new THREE.Group();
@@ -803,15 +837,13 @@ export function buildWW2Room(): RoomRig {
   lampPivot.add(shadeCap);
 
   // Glowing tungsten bulb
-  const bulb = new THREE.Mesh(
-    new THREE.SphereGeometry(0.048, 16, 16),
-    new THREE.MeshStandardMaterial({
-      color: 0xfff0c8,
-      emissive: new THREE.Color(0xffb85c),
-      emissiveIntensity: 2.6,
-      roughness: 0.2,
-    }),
-  );
+  const bulbMat = new THREE.MeshStandardMaterial({
+    color: 0xfff0c8,
+    emissive: new THREE.Color(0xffb85c),
+    emissiveIntensity: 2.6,
+    roughness: 0.2,
+  });
+  const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.048, 16, 16), bulbMat);
   bulb.position.y = -cordLen - 0.09;
   lampPivot.add(bulb);
 
@@ -835,6 +867,15 @@ export function buildWW2Room(): RoomRig {
   const wallFill = new THREE.PointLight(0xd9b37c, 2.8, 7.5, 1.6);
   wallFill.position.set(0.35, 2.25, -1.65);
   group.add(wallFill);
+
+  // Dual theme rim lights (used for Cyber Neon, Botanical, Mahogany, Daylight)
+  const rimLeftLight = new THREE.PointLight(0xc89b3c, 0, 6.5, 1.6);
+  rimLeftLight.position.set(-2.1, 1.85, -0.8);
+  group.add(rimLeftLight);
+
+  const rimRightLight = new THREE.PointLight(0x6f7e4d, 0, 6.5, 1.6);
+  rimRightLight.position.set(2.1, 1.85, -0.8);
+  group.add(rimRightLight);
 
   // Subtle hemisphere room ambient
   const hemi = new THREE.HemisphereLight(0x6e6a5e, 0x1d1610, 0.42);
@@ -896,10 +937,107 @@ export function buildWW2Room(): RoomRig {
   };
 
   const setRoomFocusDim = (dimmed: boolean) => {
-    gsap.to(spotLight, { intensity: dimmed ? 7.5 : 14, duration: 0.9, ease: 'power2.inOut' });
-    gsap.to(lampBounce, { intensity: dimmed ? 1.0 : 2.2, duration: 0.9, ease: 'power2.inOut' });
-    gsap.to(wallFill, { intensity: dimmed ? 0.9 : 2.8, duration: 0.9, ease: 'power2.inOut' });
-    gsap.to(hemi, { intensity: dimmed ? 0.22 : 0.42, duration: 0.9, ease: 'power2.inOut' });
+    isDimmed = dimmed;
+    gsap.to(spotLight, {
+      intensity: dimmed ? currentTheme.spotDimIntensity : currentTheme.spotIntensity,
+      duration: 0.9,
+      ease: 'power2.inOut',
+    });
+    gsap.to(lampBounce, {
+      intensity: dimmed ? currentTheme.bounceDimIntensity : currentTheme.bounceIntensity,
+      duration: 0.9,
+      ease: 'power2.inOut',
+    });
+    gsap.to(wallFill, {
+      intensity: dimmed ? currentTheme.wallFillDimIntensity : currentTheme.wallFillIntensity,
+      duration: 0.9,
+      ease: 'power2.inOut',
+    });
+    gsap.to(hemi, {
+      intensity: dimmed ? currentTheme.hemiDimIntensity : currentTheme.hemiIntensity,
+      duration: 0.9,
+      ease: 'power2.inOut',
+    });
+  };
+
+  const tweenColor = (target: THREE.Color, hex: number, duration: number) => {
+    const next = new THREE.Color(hex);
+    if (duration <= 0) {
+      target.copy(next);
+      return;
+    }
+    gsap.to(target, { r: next.r, g: next.g, b: next.b, duration, ease: 'power2.inOut' });
+  };
+
+  const applyTheme = (theme: ThemeConfig, immediate = false) => {
+    const prevId = currentTheme.id;
+    currentTheme = theme;
+    const dur = immediate ? 0 : 0.95;
+
+    // Materials
+    tweenColor(wallMat.color, theme.wallColorHex, dur);
+    tweenColor(wainscotMat.color, theme.wainscotColorHex, dur);
+    tweenColor(ceilingMat.color, theme.ceilingColorHex, dur);
+    tweenColor(floorMat.color, theme.floorColorHex, dur);
+    tweenColor(deskTopMat.color, theme.deskTopColorHex, dur);
+    tweenColor(blotterMat.color, theme.blotterColorHex, dur);
+    tweenColor(shadeMat.color, theme.shadeColorHex, dur);
+    tweenColor(bulbMat.emissive, theme.bulbEmissiveHex, dur);
+
+    // Light colors & intensities
+    tweenColor(spotLight.color, theme.spotColor, dur);
+    tweenColor(lampBounce.color, theme.bounceColor, dur);
+    tweenColor(wallFill.color, theme.wallFillColor, dur);
+    tweenColor(hemi.color, theme.hemiSkyColor, dur);
+    tweenColor(hemi.groundColor, theme.hemiGroundColor, dur);
+    tweenColor(rimLeftLight.color, theme.rimLeftColor, dur);
+    tweenColor(rimRightLight.color, theme.rimRightColor, dur);
+
+    const targets = {
+      spot: isDimmed ? theme.spotDimIntensity : theme.spotIntensity,
+      bounce: isDimmed ? theme.bounceDimIntensity : theme.bounceIntensity,
+      wall: isDimmed ? theme.wallFillDimIntensity : theme.wallFillIntensity,
+      hemi: isDimmed ? theme.hemiDimIntensity : theme.hemiIntensity,
+      rimL: isDimmed ? theme.rimLeftIntensity * 0.4 : theme.rimLeftIntensity,
+      rimR: isDimmed ? theme.rimRightIntensity * 0.4 : theme.rimRightIntensity,
+    };
+
+    if (immediate) {
+      spotLight.intensity = targets.spot;
+      lampBounce.intensity = targets.bounce;
+      wallFill.intensity = targets.wall;
+      hemi.intensity = targets.hemi;
+      rimLeftLight.intensity = targets.rimL;
+      rimRightLight.intensity = targets.rimR;
+    } else {
+      gsap.to(spotLight, { intensity: targets.spot, duration: dur, ease: 'power2.inOut' });
+      gsap.to(lampBounce, { intensity: targets.bounce, duration: dur, ease: 'power2.inOut' });
+      gsap.to(wallFill, { intensity: targets.wall, duration: dur, ease: 'power2.inOut' });
+      gsap.to(hemi, { intensity: targets.hemi, duration: dur, ease: 'power2.inOut' });
+      gsap.to(rimLeftLight, { intensity: targets.rimL, duration: dur, ease: 'power2.inOut' });
+      gsap.to(rimRightLight, { intensity: targets.rimR, duration: dur, ease: 'power2.inOut' });
+    }
+
+    typewriter.setGuideTorchTheme(theme.guideTorchColor, theme.guideTorchIntensity);
+
+    // Swap theme-specific accent prop groups smoothly
+    if (prevId !== theme.id || immediate) {
+      for (const [id, pg] of Object.entries(themePropGroups) as Array<[ThemeId, THREE.Group]>) {
+        gsap.killTweensOf(pg.scale);
+        if (id === theme.id) {
+          pg.visible = true;
+          if (immediate) {
+            pg.scale.set(1, 1, 1);
+          } else {
+            pg.scale.set(0.92, 0.92, 0.92);
+            gsap.to(pg.scale, { x: 1, y: 1, z: 1, duration: 0.65, ease: 'back.out(1.2)' });
+          }
+        } else {
+          pg.visible = false;
+          pg.scale.set(1, 1, 1);
+        }
+      }
+    }
   };
 
   return {
@@ -915,6 +1053,7 @@ export function buildWW2Room(): RoomRig {
     getFiledDocWorldPos,
     setFiledDocHidden,
     setRoomFocusDim,
+    applyTheme,
     interactiveRoots: [blankStackGroup, dynamicFilesContainer],
   };
 }

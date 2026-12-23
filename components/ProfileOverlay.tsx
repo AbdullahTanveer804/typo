@@ -8,6 +8,7 @@ import {
   type PublicProfile,
   type StampId,
 } from '@/lib/storage/types';
+import { resolveTheme } from '@/lib/themes/themeConfig';
 import { StampIcon } from './StampIcon';
 
 interface ProfileOverlayProps {
@@ -226,36 +227,49 @@ export default function ProfileOverlay({
               </div>
             ) : (
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4">
-                {profiles.map((profile) => (
-                  <button
-                    key={profile.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedProfile(profile);
-                      setPin('');
-                      setPinError(null);
-                      setLockSeconds(0);
-                    }}
-                    className="group flex flex-col items-center border border-[#c89b3c]/25 bg-[#1d1812]/80 px-4 py-5 text-center transition duration-200 hover:-translate-y-0.5 hover:border-[#c89b3c]/70 hover:bg-[#251e16]/90 focus-visible:outline-2 focus-visible:outline-[#c89b3c]"
-                  >
-                    <div
-                      className="flex h-14 w-14 items-center justify-center rounded-full border-2 shadow-inner transition-transform duration-200 group-hover:scale-105"
-                      style={{
-                        borderColor: profile.accent_color,
-                        backgroundColor: `${profile.accent_color}24`,
-                        color: profile.accent_color,
+                {profiles.map((profile) => {
+                  const pTheme = resolveTheme(profile.theme_id);
+                  const docCount = profile.document_count ?? 0;
+                  return (
+                    <button
+                      key={profile.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedProfile(profile);
+                        setPin('');
+                        setPinError(null);
+                        setLockSeconds(0);
                       }}
+                      className="group flex flex-col items-center border border-[#c89b3c]/25 bg-[#1d1812]/80 px-4 py-5 text-center transition duration-200 hover:-translate-y-0.5 hover:border-[#c89b3c]/70 hover:bg-[#251e16]/90 focus-visible:outline-2 focus-visible:outline-[#c89b3c]"
                     >
-                      <StampIcon stamp={profile.avatar_stamp} className="h-6 w-6" />
-                    </div>
-                    <span className="mt-3 line-clamp-1 font-display text-lg tracking-wide text-[#efe3c8]">
-                      {profile.display_name}
-                    </span>
-                    <span className="mt-0.5 font-mono text-[10px] uppercase tracking-[0.2em] text-[#9c8e73]">
-                      Station Ready
-                    </span>
-                  </button>
-                ))}
+                      <div
+                        className="flex h-14 w-14 items-center justify-center rounded-full border-2 shadow-inner transition-transform duration-200 group-hover:scale-105"
+                        style={{
+                          borderColor: profile.accent_color,
+                          backgroundColor: `${profile.accent_color}24`,
+                          color: profile.accent_color,
+                        }}
+                      >
+                        <StampIcon stamp={profile.avatar_stamp} className="h-6 w-6" />
+                      </div>
+                      <span className="mt-3 line-clamp-1 font-display text-lg tracking-wide text-[#efe3c8]">
+                        {profile.display_name}
+                      </span>
+                      <span className="mt-0.5 font-mono text-[10px] uppercase tracking-[0.18em] text-[#b4a587]">
+                        {docCount} {docCount === 1 ? 'File' : 'Files'}
+                      </span>
+                      <span className="mt-1.5 inline-flex items-center gap-1.5 rounded-full border border-[#c89b3c]/25 bg-black/25 px-2 py-0.5 font-mono text-[9px] uppercase tracking-[0.14em] text-[#ccbda0]">
+                        <span
+                          className="h-2 w-2 rounded-full"
+                          style={{
+                            background: `linear-gradient(135deg, ${pTheme.swatch} 50%, ${pTheme.accentSwatch} 50%)`,
+                          }}
+                        />
+                        {pTheme.shortName}
+                      </span>
+                    </button>
+                  );
+                })}
 
                 {/* Add Profile Card */}
                 <button

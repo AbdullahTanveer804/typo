@@ -35,7 +35,9 @@ export interface ProfileRecord {
   created_at: string;
 }
 
-export type PublicProfile = Omit<ProfileRecord, 'pin_hash' | 'pin_salt'>;
+export type PublicProfile = Omit<ProfileRecord, 'pin_hash' | 'pin_salt'> & {
+  document_count?: number;
+};
 
 export interface DocumentRecord {
   id: string;
@@ -81,6 +83,7 @@ export interface StorageRepository {
   getProfileById(id: string): Promise<ProfileRecord | null>;
   getPublicProfileById(id: string): Promise<PublicProfile | null>;
   createProfile(input: CreateProfileInput): Promise<PublicProfile>;
+  updateProfileTheme(profileId: string, themeId: string): Promise<PublicProfile | null>;
 
   listDocuments(profileId: string): Promise<DocumentRecord[]>;
   getDocument(profileId: string, docId: string): Promise<DocumentRecord | null>;
