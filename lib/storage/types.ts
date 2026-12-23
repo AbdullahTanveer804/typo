@@ -104,4 +104,6 @@ export interface StorageRepository {
   downloadMedia?(
     path: string,
   ): Promise<{ data: Uint8Array; contentType: string } | null>;
+
+  ping(): Promise<boolean>;
 }

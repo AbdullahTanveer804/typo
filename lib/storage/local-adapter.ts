@@ -219,4 +219,9 @@ export class LocalStorageRepository implements StorageRepository {
       return db.documents.length < before;
     });
   }
+
+  async ping(): Promise<boolean> {
+    await this.readDb();
+    return true;
+  }
 }

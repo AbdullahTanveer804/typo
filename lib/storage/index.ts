@@ -30,7 +30,8 @@ export function getStorage(): StorageRepository {
   const cached = globalForStorage.__typoStorage;
   if (
     cached?.mode === mode &&
-    typeof cached.repo.updateProfileTheme === 'function'
+    typeof cached.repo.updateProfileTheme === 'function' &&
+    typeof cached.repo.ping === 'function'
   ) {
     return cached.repo;
   }

@@ -263,4 +263,16 @@ export class SupabaseStorageRepository implements StorageRepository {
       contentType: data.type || 'application/octet-stream',
     };
   }
+
+  async ping(): Promise<boolean> {
+    const { error } = await this.client
+      .from('profiles')
+      .select('id')
+      .limit(1);
+
+    if (error) {
+      throw new Error(`Supabase keepalive ping failed: ${error.message}`);
+    }
+    return true;
+  }
 }
