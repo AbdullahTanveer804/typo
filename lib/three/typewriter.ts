@@ -1,5 +1,6 @@
+import gsap from 'gsap';
 import * as THREE from 'three';
-import { createNameplateTexture, createPaperTexture, createWornMetalTexture } from './textures';
+import { createNameplateTexture, createWornMetalTexture } from './textures';
 
 export interface TypewriterRig {
   group: THREE.Group;
@@ -7,6 +8,14 @@ export interface TypewriterRig {
   platenMesh: THREE.Mesh;
   typebarBasketGroup: THREE.Group;
   keysGroup: THREE.Group;
+  paperSlotAnchor: THREE.Group;
+  guideSliderGroup: THREE.Group;
+  guideTorchLight: THREE.PointLight;
+  triggerTypebarStrike: (seed?: number) => void;
+  setCarriageColumn: (normX: number) => void;
+  triggerCarriageReturn: () => void;
+  rollPlaten: (deltaRad: number) => void;
+  setTypingModeLights: (active: boolean) => void;
 }
 
 export function buildTypewriter(): TypewriterRig {
@@ -76,7 +85,6 @@ export function buildTypewriter(): TypewriterRig {
   basePlate.receiveShadow = true;
   group.add(basePlate);
 
-  // Keyboard tray slope front
   const frontDeck = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.05, 0.21), darkTrimMat);
   frontDeck.position.set(0, 0.072, 0.11);
   frontDeck.rotation.x = 0.2;
@@ -84,7 +92,6 @@ export function buildTypewriter(): TypewriterRig {
   frontDeck.receiveShadow = true;
   group.add(frontDeck);
 
-  // Rear main housing cheeks (framing the open typebar basket)
   const leftCheek = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.155, 0.22), castIronMat);
   leftCheek.position.set(-0.205, 0.135, -0.075);
   leftCheek.castShadow = true;
@@ -101,7 +108,6 @@ export function buildTypewriter(): TypewriterRig {
   rearWall.receiveShadow = true;
   group.add(rearWall);
 
-  // Curved front bridge housing holding the nameplate
   const frontBridge = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.044, 0.055), castIronMat);
   frontBridge.position.set(0, 0.195, -0.005);
   frontBridge.castShadow = true;
@@ -129,11 +135,13 @@ export function buildTypewriter(): TypewriterRig {
     metalness: 0.1,
   });
 
+  const spools: THREE.Mesh[] = [];
   for (const sx of [-0.145, 0.145]) {
     const spool = new THREE.Mesh(spoolGeo, ribbonMat);
     spool.position.set(sx, 0.195, -0.065);
     spool.castShadow = true;
     group.add(spool);
+    spools.push(spool);
 
     const spoolRim = new THREE.Mesh(
       new THREE.TorusGeometry(0.042, 0.003, 8, 24),
@@ -148,7 +156,6 @@ export function buildTypewriter(): TypewriterRig {
     group.add(cap);
   }
 
-  // Ribbon band across the printing point
   const ribbonStrip = new THREE.Mesh(
     new THREE.BoxGeometry(0.29, 0.012, 0.002),
     ribbonMat,
@@ -156,7 +163,7 @@ export function buildTypewriter(): TypewriterRig {
   ribbonStrip.position.set(0, 0.205, -0.092);
   group.add(ribbonStrip);
 
-  // 4. Visible semicircular typebar basket (ready for Milestone 2 key strike animation)
+  // 4. Visible semicircular typebar basket + active animated strike hammer
   const typebarBasketGroup = new THREE.Group();
   typebarBasketGroup.name = 'typebar-basket';
   typebarBasketGroup.position.set(0, 0.115, -0.015);
@@ -203,7 +210,25 @@ export function buildTypewriter(): TypewriterRig {
   slugsInst.instanceMatrix.needsUpdate = true;
   typebarBasketGroup.add(barsInst, slugsInst);
 
-  // 5. Movable carriage assembly (ready for Milestone 2 carriage slide & return)
+  // Active flying strike typebar (snaps up to strike point on every keystroke)
+  const strikeBarPivot = new THREE.Group();
+  strikeBarPivot.name = 'active-strike-typebar';
+  strikeBarPivot.position.set(0, 0.06, -0.025);
+  strikeBarPivot.rotation.x = 0.85;
+  const strikeArm = new THREE.Mesh(
+    new THREE.BoxGeometry(0.006, 0.145, 0.004),
+    chromeMat,
+  );
+  strikeArm.position.y = 0.072;
+  const strikeSlug = new THREE.Mesh(
+    new THREE.BoxGeometry(0.012, 0.018, 0.01),
+    darkTrimMat,
+  );
+  strikeSlug.position.set(0, 0.145, -0.004);
+  strikeBarPivot.add(strikeArm, strikeSlug);
+  typebarBasketGroup.add(strikeBarPivot);
+
+  // 5. Movable carriage assembly (no static paper — real ActivePaper feeds here!)
   const carriageGroup = new THREE.Group();
   carriageGroup.name = 'typewriter-carriage';
   carriageGroup.position.set(0, 0.24, -0.145);
@@ -251,23 +276,24 @@ export function buildTypewriter(): TypewriterRig {
     carriageGroup.add(knob);
   }
 
-  // Left carriage return lever
+  // Left carriage return lever pivot (kicks inward on Enter)
+  const returnLeverPivot = new THREE.Group();
+  returnLeverPivot.position.set(-0.26, 0.068, 0.04);
   const returnArm = new THREE.Mesh(
     new THREE.BoxGeometry(0.11, 0.008, 0.01),
     chromeMat,
   );
-  returnArm.position.set(-0.23, 0.068, 0.052);
+  returnArm.position.set(0.04, 0, 0.012);
   returnArm.rotation.y = 0.28;
   returnArm.castShadow = true;
-  carriageGroup.add(returnArm);
-
   const returnPaddle = new THREE.Mesh(
     new THREE.BoxGeometry(0.042, 0.016, 0.014),
     chromeMat,
   );
-  returnPaddle.position.set(-0.17, 0.068, 0.07);
+  returnPaddle.position.set(0.095, 0, 0.03);
   returnPaddle.rotation.y = -0.35;
-  carriageGroup.add(returnPaddle);
+  returnLeverPivot.add(returnArm, returnPaddle);
+  carriageGroup.add(returnLeverPivot);
 
   // Paper bail bar + small rubber rollers
   const bailBar = new THREE.Mesh(
@@ -288,7 +314,7 @@ export function buildTypewriter(): TypewriterRig {
     carriageGroup.add(roller);
   }
 
-  // Paper support plate & a loaded preview sheet resting in the carriage
+  // Paper support plate behind the platen slot
   const paperSupport = new THREE.Mesh(
     new THREE.BoxGeometry(0.42, 0.14, 0.006),
     castIronMat,
@@ -298,22 +324,39 @@ export function buildTypewriter(): TypewriterRig {
   paperSupport.castShadow = true;
   carriageGroup.add(paperSupport);
 
-  const loadedPaperTex = createPaperTexture('typed', 404);
-  const loadedPaper = new THREE.Mesh(
-    new THREE.BoxGeometry(0.32, 0.21, 0.002),
-    new THREE.MeshStandardMaterial({
-      map: loadedPaperTex,
-      roughness: 0.92,
-      metalness: 0.0,
-    }),
-  );
-  loadedPaper.position.set(0, 0.112, -0.024);
-  loadedPaper.rotation.x = -0.2;
-  loadedPaper.castShadow = true;
-  loadedPaper.receiveShadow = true;
-  carriageGroup.add(loadedPaper);
+  // Upright writing anchor for ActivePaper (keeps paper centered above platen)
+  const paperSlotAnchor = new THREE.Group();
+  paperSlotAnchor.name = 'paper-slot-anchor';
+  paperSlotAnchor.position.set(0, 0.225, -0.018);
+  paperSlotAnchor.rotation.x = -0.2;
+  carriageGroup.add(paperSlotAnchor);
 
-  // 6. Bank of vintage round chrome-rimmed keys (InstancedMesh for low draw calls)
+  // Chrome metal guide rod sitting right across the active typing line
+  const guideRod = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.0032, 0.0032, 0.36, 10),
+    chromeMat,
+  );
+  guideRod.rotation.z = Math.PI / 2;
+  guideRod.position.set(0, 0.072, 0.028);
+  carriageGroup.add(guideRod);
+
+  // Sliding letter guide with attached warm mini torch light
+  const guideSliderGroup = new THREE.Group();
+  guideSliderGroup.name = 'letter-guide-slider';
+  guideSliderGroup.position.set(0, 0.072, 0.032);
+  carriageGroup.add(guideSliderGroup);
+
+  const sliderNotch = new THREE.Mesh(
+    new THREE.BoxGeometry(0.022, 0.018, 0.01),
+    brassMat,
+  );
+  guideSliderGroup.add(sliderNotch);
+
+  const guideTorchLight = new THREE.PointLight(0xffcf82, 0.0, 1.35, 1.8);
+  guideTorchLight.position.set(0, 0.06, 0.12);
+  guideSliderGroup.add(guideTorchLight);
+
+  // 6. Bank of vintage round chrome-rimmed keys (InstancedMesh)
   const keysGroup = new THREE.Group();
   keysGroup.name = 'typewriter-keys';
   group.add(keysGroup);
@@ -338,7 +381,7 @@ export function buildTypewriter(): TypewriterRig {
     const rowWidth = (count - 1) * spacing;
     const y = 0.126 - r * 0.015;
     const z = 0.058 + r * 0.036;
-    const stagger = (r % 2 === 0 ? 0 : 0.008);
+    const stagger = r % 2 === 0 ? 0 : 0.008;
 
     for (let k = 0; k < count; k++) {
       const x = -rowWidth / 2 + k * spacing + stagger;
@@ -365,7 +408,6 @@ export function buildTypewriter(): TypewriterRig {
   stemsInst.instanceMatrix.needsUpdate = true;
   keysGroup.add(rimsInst, facesInst, stemsInst);
 
-  // Spacebar
   const spaceBar = new THREE.Mesh(
     new THREE.BoxGeometry(0.24, 0.014, 0.028),
     darkTrimMat,
@@ -375,11 +417,112 @@ export function buildTypewriter(): TypewriterRig {
   spaceBar.castShadow = true;
   keysGroup.add(spaceBar);
 
+  // --- Animation helpers ---
+  const triggerTypebarStrike = (seed = 0) => {
+    gsap.killTweensOf(strikeBarPivot.rotation);
+    const yawSpread = ((Math.sin(seed * 1.37) + 1) * 0.5 - 0.5) * 0.42;
+    strikeBarPivot.rotation.set(0.82, yawSpread, 0);
+
+    gsap.to(strikeBarPivot.rotation, {
+      x: -0.32,
+      y: 0,
+      duration: 0.042,
+      ease: 'power2.out',
+      onComplete: () => {
+        gsap.to(strikeBarPivot.rotation, {
+          x: 0.85,
+          y: 0,
+          duration: 0.095,
+          ease: 'power2.in',
+        });
+      },
+    });
+
+    // Advance ink ribbon spools subtly
+    for (const s of spools) {
+      s.rotation.y += 0.045;
+    }
+
+    // Subtle tiny platen impact shake
+    gsap.fromTo(
+      platenMesh.position,
+      { z: 0.006 },
+      { z: 0.01, duration: 0.06, ease: 'power1.out' },
+    );
+  };
+
+  const setCarriageColumn = (normX: number) => {
+    const clamped = THREE.MathUtils.clamp(normX, 0, 1);
+    // Slide carriage slightly left as user types right, and move letter guide right
+    const targetCarriageX = (0.5 - clamped) * 0.12;
+    const targetGuideX = (clamped - 0.5) * 0.23;
+
+    gsap.to(carriageGroup.position, {
+      x: targetCarriageX,
+      duration: 0.08,
+      ease: 'power2.out',
+      overwrite: 'auto',
+    });
+    gsap.to(guideSliderGroup.position, {
+      x: targetGuideX,
+      duration: 0.075,
+      ease: 'power2.out',
+      overwrite: 'auto',
+    });
+  };
+
+  const triggerCarriageReturn = () => {
+    gsap.to(carriageGroup.position, {
+      x: 0.06,
+      duration: 0.24,
+      ease: 'power2.inOut',
+      overwrite: 'auto',
+    });
+    gsap.to(guideSliderGroup.position, {
+      x: -0.115,
+      duration: 0.24,
+      ease: 'power2.inOut',
+      overwrite: 'auto',
+    });
+    gsap.fromTo(
+      returnLeverPivot.rotation,
+      { y: 0 },
+      {
+        y: -0.35,
+        duration: 0.1,
+        ease: 'power2.out',
+        yoyo: true,
+        repeat: 1,
+      },
+    );
+    platenMesh.rotation.x += 0.42;
+  };
+
+  const rollPlaten = (deltaRad: number) => {
+    platenMesh.rotation.x += deltaRad;
+  };
+
+  const setTypingModeLights = (active: boolean) => {
+    gsap.to(guideTorchLight, {
+      intensity: active ? 1.85 : 0,
+      duration: 0.7,
+      ease: 'power2.inOut',
+    });
+  };
+
   return {
     group,
     carriageGroup,
     platenMesh,
     typebarBasketGroup,
     keysGroup,
+    paperSlotAnchor,
+    guideSliderGroup,
+    guideTorchLight,
+    triggerTypebarStrike,
+    setCarriageColumn,
+    triggerCarriageReturn,
+    rollPlaten,
+    setTypingModeLights,
   };
 }

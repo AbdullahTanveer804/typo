@@ -1,21 +1,25 @@
 import gsap from 'gsap';
 import * as THREE from 'three';
-import { buildWW2Room, DESK_TOP_Y, type RoomRig } from './room';
+import type { TypewriterAudioEngine } from '@/lib/audio/typewriterAudio';
+import type { DocumentRecord } from '@/lib/storage/types';
+import { ActivePaperRig, type PaperScreenRect } from './active-paper';
+import { buildWW2Room, DESK_TOP_Y, type HoverHit, type RoomRig } from './room';
 
-export type CameraMode = 'establishing' | 'desk';
-export type InteractivePropId = 'blank-stack' | 'filed-stack';
+export type CameraMode = 'establishing' | 'desk' | 'typing';
+export type { HoverHit } from './room';
 
 export interface SceneCallbacks {
-  onHoverProp?: (prop: InteractivePropId | null) => void;
-  onSelectProp?: (prop: InteractivePropId) => void;
+  onHoverHit?: (hit: HoverHit) => void;
+  onSelectHit?: (hit: Exclude<HoverHit, null>) => void;
+  onPaperRectChange?: (rect: PaperScreenRect | null) => void;
   onContextLost?: () => void;
   onContextRestored?: () => void;
 }
 
 interface OrbitState {
   radius: number;
-  theta: number; // azimuth around Y
-  phi: number; // polar from +Y
+  theta: number;
+  phi: number;
 }
 
 const CAMERA_PRESETS: Record<
@@ -30,16 +34,17 @@ const CAMERA_PRESETS: Record<
     pos: [0.0, 1.46, 1.18],
     target: [0.0, DESK_TOP_Y + 0.17, -0.14],
   },
+  typing: {
+    pos: [0.0, 1.32, 0.52],
+    target: [0.0, DESK_TOP_Y + 0.34, -0.16],
+  },
 };
 
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
 
-function toSpherical(
-  pos: THREE.Vector3,
-  target: THREE.Vector3,
-): OrbitState {
+function toSpherical(pos: THREE.Vector3, target: THREE.Vector3): OrbitState {
   const offset = new THREE.Vector3().subVectors(pos, target);
   const s = new THREE.Spherical().setFromVector3(offset);
   return {
@@ -56,6 +61,7 @@ export class SceneManager {
   private readonly scene: THREE.Scene;
   private readonly camera: THREE.PerspectiveCamera;
   private readonly room: RoomRig;
+  private readonly activePaper: ActivePaperRig;
   private readonly torchLight: THREE.PointLight;
   private readonly raycaster = new THREE.Raycaster();
   private readonly pointerNDC = new THREE.Vector2(0, 0);
@@ -65,14 +71,15 @@ export class SceneManager {
   private readonly desiredOrbit: OrbitState;
   private readonly clockTimer = new THREE.Clock();
 
+  private cameraMode: CameraMode = 'establishing';
+  private activeTimeline: gsap.core.Timeline | null = null;
   private rafId: number | null = null;
   private resizeObserver: ResizeObserver;
   private isTransitioning = false;
   private isDragging = false;
-  private pointerDownPos = { x: 0, y: 0 };
   private lastPointerPos = { x: 0, y: 0 };
   private draggedDistance = 0;
-  private hoveredProp: InteractivePropId | null = null;
+  private hoveredHit: HoverHit = null;
   private lastClockSecond = -1;
   private disposed = false;
 
@@ -104,16 +111,19 @@ export class SceneManager {
     this.scene.background = new THREE.Color(0x0c0a08);
     this.scene.fog = new THREE.FogExp2(0x100d0a, 0.085);
 
-    this.camera = new THREE.PerspectiveCamera(46, width / height, 0.08, 25);
+    this.camera = new THREE.PerspectiveCamera(46, width / height, 0.05, 25);
     this.camera.position.set(...CAMERA_PRESETS.establishing.pos);
     this.camera.lookAt(this.cameraTarget);
 
     this.currentOrbit = toSpherical(this.camera.position, this.cameraTarget);
     this.desiredOrbit = { ...this.currentOrbit };
 
-    // Build WWII secret files room
+    // Build WWII secret files room & animated active paper
     this.room = buildWW2Room();
     this.scene.add(this.room.group);
+
+    this.activePaper = new ActivePaperRig();
+    this.scene.add(this.activePaper.group);
 
     // Handheld warm cursor torch light
     this.torchLight = new THREE.PointLight(0xffd089, 2.2, 3.6, 1.85);
@@ -132,60 +142,622 @@ export class SceneManager {
     this.resizeObserver = new ResizeObserver(this.handleResize);
     this.resizeObserver.observe(this.container);
 
-    // Start live animation loop immediately
     this.animate();
   }
 
-  public setCameraMode(mode: CameraMode, immediate = false): void {
-    const preset = CAMERA_PRESETS[mode];
-    const targetPos = new THREE.Vector3(...preset.pos);
-    const targetLook = new THREE.Vector3(...preset.target);
+  private getSlotWorldTransform(): { pos: THREE.Vector3; quat: THREE.Quaternion } {
+    this.room.typewriter.group.updateWorldMatrix(true, true);
+    const pos = new THREE.Vector3();
+    const quat = new THREE.Quaternion();
+    this.room.typewriter.paperSlotAnchor.getWorldPosition(pos);
+    this.room.typewriter.paperSlotAnchor.getWorldQuaternion(quat);
+    return { pos, quat };
+  }
 
+  private getSlotWorldEuler(): THREE.Euler {
+    const { quat } = this.getSlotWorldTransform();
+    return new THREE.Euler().setFromQuaternion(quat, 'XYZ');
+  }
+
+  private killActiveTimeline(): void {
+    if (this.activeTimeline) {
+      this.activeTimeline.kill();
+      this.activeTimeline = null;
+    }
     gsap.killTweensOf(this.camera.position);
     gsap.killTweensOf(this.cameraTarget);
+    gsap.killTweensOf(this.activePaper.group.position);
+    gsap.killTweensOf(this.activePaper.group.rotation);
+    gsap.killTweensOf(this.activePaper.deform);
+  }
+
+  private tweenCameraTo(
+    tl: gsap.core.Timeline,
+    mode: CameraMode,
+    duration: number,
+    position = 0,
+  ): void {
+    const preset = CAMERA_PRESETS[mode];
+    this.cameraMode = mode;
+    tl.to(
+      this.cameraTarget,
+      {
+        x: preset.target[0],
+        y: preset.target[1],
+        z: preset.target[2],
+        duration,
+        ease: 'power3.inOut',
+      },
+      position,
+    );
+    tl.to(
+      this.camera.position,
+      {
+        x: preset.pos[0],
+        y: preset.pos[1],
+        z: preset.pos[2],
+        duration,
+        ease: 'power3.inOut',
+        onUpdate: () => {
+          this.camera.lookAt(this.cameraTarget);
+        },
+      },
+      position,
+    );
+  }
+
+  private syncOrbitFromCamera(): void {
+    const next = toSpherical(this.camera.position, this.cameraTarget);
+    Object.assign(this.currentOrbit, next);
+    Object.assign(this.desiredOrbit, next);
+  }
+
+  public setCameraMode(mode: CameraMode, immediate = false): void {
+    if (this.cameraMode === mode && !immediate) return;
+    const preset = CAMERA_PRESETS[mode];
+    this.cameraMode = mode;
+
+    this.killActiveTimeline();
 
     if (immediate) {
-      this.camera.position.copy(targetPos);
-      this.cameraTarget.copy(targetLook);
+      this.camera.position.set(...preset.pos);
+      this.cameraTarget.set(...preset.target);
       this.camera.lookAt(this.cameraTarget);
-      const next = toSpherical(this.camera.position, this.cameraTarget);
-      Object.assign(this.currentOrbit, next);
-      Object.assign(this.desiredOrbit, next);
+      this.syncOrbitFromCamera();
       this.isTransitioning = false;
       return;
     }
 
     this.isTransitioning = true;
-    const duration = 1.45;
-
-    gsap.to(this.cameraTarget, {
-      x: targetLook.x,
-      y: targetLook.y,
-      z: targetLook.z,
-      duration,
-      ease: 'power3.inOut',
-    });
-
-    gsap.to(this.camera.position, {
-      x: targetPos.x,
-      y: targetPos.y,
-      z: targetPos.z,
-      duration,
-      ease: 'power3.inOut',
-      onUpdate: () => {
-        this.camera.lookAt(this.cameraTarget);
-      },
+    const tl = gsap.timeline({
       onComplete: () => {
-        const next = toSpherical(this.camera.position, this.cameraTarget);
-        Object.assign(this.currentOrbit, next);
-        Object.assign(this.desiredOrbit, next);
+        this.syncOrbitFromCamera();
         this.isTransitioning = false;
+        this.activeTimeline = null;
       },
+    });
+    this.tweenCameraTo(tl, mode, 1.35, 0);
+    this.activeTimeline = tl;
+  }
+
+  public setDocuments(docs: DocumentRecord[]): void {
+    this.room.updateFiledDocuments(docs);
+  }
+
+  public getPaperScreenRect(): PaperScreenRect | null {
+    if (!this.activePaper.group.visible) return null;
+    const w = Math.max(this.container.clientWidth, 1);
+    const h = Math.max(this.container.clientHeight, 1);
+    return this.activePaper.getUprightScreenRect(this.camera, w, h);
+  }
+
+  public updateActivePaperTexture(frontCanvas: HTMLCanvasElement): void {
+    this.activePaper.setFrontCanvas(frontCanvas);
+  }
+
+  /** Continuous 3D shot: Lift blank sheet from left pile -> roll around platen -> typing framing */
+  public openNewPaper(
+    frontCanvas: HTMLCanvasElement,
+    audio?: TypewriterAudioEngine,
+  ): Promise<PaperScreenRect> {
+    return new Promise((resolve) => {
+      this.killActiveTimeline();
+      this.isTransitioning = true;
+      this.room.setHoverHit(null);
+      this.hoveredHit = null;
+      this.room.setFiledDocHidden(null);
+      this.callbacks.onPaperRectChange?.(null);
+
+      // Reset carriage to left margin before feeding
+      gsap.set(this.room.typewriter.carriageGroup.position, { x: 0.04 });
+      gsap.set(this.room.typewriter.guideSliderGroup.position, { x: -0.1 });
+
+      const startPos = this.room.getBlankStackTopWorldPos();
+      const slot = this.getSlotWorldTransform();
+      const slotEuler = this.getSlotWorldEuler();
+
+      this.activePaper.setFrontCanvas(frontCanvas);
+      this.activePaper.clearBackCanvas();
+      this.activePaper.group.visible = true;
+      this.activePaper.group.position.copy(startPos);
+      this.activePaper.group.rotation.set(-Math.PI / 2, 0.08, 0);
+      this.activePaper.resetDeform({ rollProgress: 0, foldBottom: 0, foldTop: 0, flutter: 0 });
+
+      this.room.setRoomFocusDim(true);
+      this.room.typewriter.setTypingModeLights(true);
+
+      audio?.playPaperRustle();
+
+      const tl = gsap.timeline({
+        onComplete: () => {
+          this.activePaper.resetDeform({ rollProgress: 0, foldBottom: 0, foldTop: 0, flutter: 0 });
+          this.syncOrbitFromCamera();
+          this.isTransitioning = false;
+          this.activeTimeline = null;
+          const rect = this.getPaperScreenRect()!;
+          this.callbacks.onPaperRectChange?.(rect);
+          resolve(rect);
+        },
+      });
+
+      // Stage 1: Lift & arc behind the platen
+      tl.to(
+        this.activePaper.group.position,
+        {
+          x: (startPos.x + slot.pos.x) * 0.48,
+          y: DESK_TOP_Y + 0.56,
+          z: slot.pos.z - 0.14,
+          duration: 0.55,
+          ease: 'power2.out',
+        },
+        0,
+      );
+      tl.to(
+        this.activePaper.group.rotation,
+        {
+          x: -0.45,
+          y: 0,
+          z: 0,
+          duration: 0.55,
+          ease: 'power2.out',
+        },
+        0,
+      );
+      tl.to(
+        this.activePaper.deform,
+        {
+          flutter: 0.8,
+          duration: 0.3,
+          ease: 'sine.out',
+          yoyo: true,
+          repeat: 1,
+          onUpdate: () => this.activePaper.applyDeformation(),
+        },
+        0,
+      );
+
+      // Stage 2: Feed & roll smoothly around platen into upright writing position
+      tl.add(() => audio?.playPaperFeed(0.6), 0.48);
+      tl.to(
+        this.activePaper.group.position,
+        {
+          x: slot.pos.x,
+          y: slot.pos.y,
+          z: slot.pos.z,
+          duration: 0.65,
+          ease: 'power3.inOut',
+        },
+        0.52,
+      );
+      tl.to(
+        this.activePaper.group.rotation,
+        {
+          x: slotEuler.x,
+          y: slotEuler.y,
+          z: slotEuler.z,
+          duration: 0.65,
+          ease: 'power3.inOut',
+        },
+        0.52,
+      );
+      tl.to(
+        this.activePaper.deform,
+        {
+          rollProgress: 1,
+          duration: 0.3,
+          ease: 'power2.out',
+          onUpdate: () => this.activePaper.applyDeformation(),
+        },
+        0.52,
+      );
+      tl.to(
+        this.activePaper.deform,
+        {
+          rollProgress: 0,
+          duration: 0.35,
+          ease: 'power2.inOut',
+          onUpdate: () => this.activePaper.applyDeformation(),
+        },
+        0.82,
+      );
+
+      // Rotate platen roller visually during paper feed
+      tl.to(
+        this.room.typewriter.platenMesh.rotation,
+        {
+          x: '+=4.2',
+          duration: 0.65,
+          ease: 'power2.inOut',
+        },
+        0.52,
+      );
+
+      // Simultaneous continuous camera zoom into typing view
+      this.tweenCameraTo(tl, 'typing', 1.18, 0.05);
+      this.activeTimeline = tl;
     });
   }
 
-  public setDocumentCount(count: number): void {
-    this.room.updateFiledStack(count);
+  /** Continuous 3D shot: Roll empty sheet out & glide back to left blank stack */
+  public closeEmptyPaper(audio?: TypewriterAudioEngine): Promise<void> {
+    return new Promise((resolve) => {
+      this.killActiveTimeline();
+      this.isTransitioning = true;
+      this.callbacks.onPaperRectChange?.(null);
+
+      const destPos = this.room.getBlankStackTopWorldPos();
+      const slot = this.getSlotWorldTransform();
+
+      this.room.setRoomFocusDim(false);
+      this.room.typewriter.setTypingModeLights(false);
+      audio?.playPaperFeed(0.42);
+
+      const tl = gsap.timeline({
+        onComplete: () => {
+          this.activePaper.group.visible = false;
+          this.syncOrbitFromCamera();
+          this.isTransitioning = false;
+          this.activeTimeline = null;
+          resolve();
+        },
+      });
+
+      // Lift slightly out of platen
+      tl.to(
+        this.activePaper.group.position,
+        {
+          x: slot.pos.x - 0.06,
+          y: DESK_TOP_Y + 0.56,
+          z: slot.pos.z + 0.06,
+          duration: 0.42,
+          ease: 'power2.out',
+        },
+        0,
+      );
+      tl.to(
+        this.activePaper.deform,
+        {
+          rollProgress: 0.5,
+          duration: 0.24,
+          yoyo: true,
+          repeat: 1,
+          onUpdate: () => this.activePaper.applyDeformation(),
+        },
+        0,
+      );
+      tl.to(
+        this.room.typewriter.platenMesh.rotation,
+        { x: '-=3.2', duration: 0.42, ease: 'power2.out' },
+        0,
+      );
+
+      // Glide onto left blank pile
+      tl.add(() => audio?.playPaperRustle(), 0.36);
+      tl.to(
+        this.activePaper.group.position,
+        {
+          x: destPos.x,
+          y: destPos.y,
+          z: destPos.z,
+          duration: 0.58,
+          ease: 'power3.inOut',
+        },
+        0.38,
+      );
+      tl.to(
+        this.activePaper.group.rotation,
+        {
+          x: -Math.PI / 2,
+          y: 0.08,
+          z: 0,
+          duration: 0.58,
+          ease: 'power3.inOut',
+        },
+        0.38,
+      );
+
+      // Smooth camera pull back to desk view
+      this.tweenCameraTo(tl, 'desk', 1.0, 0.05);
+      this.activeTimeline = tl;
+    });
+  }
+
+  /** Continuous 3D shot: Roll out -> tri-fold in mid-air showing stamp -> land on right filed pile */
+  public foldAndFilePaper(
+    frontCanvas: HTMLCanvasElement,
+    backFlapCanvas: HTMLCanvasElement,
+    audio?: TypewriterAudioEngine,
+  ): Promise<void> {
+    return new Promise((resolve) => {
+      this.killActiveTimeline();
+      this.isTransitioning = true;
+      this.callbacks.onPaperRectChange?.(null);
+
+      this.activePaper.setFrontCanvas(frontCanvas);
+      this.activePaper.setBackCanvas(backFlapCanvas);
+      this.activePaper.group.visible = true;
+
+      const destPos = this.room.getFiledDocWorldPos();
+      const slot = this.getSlotWorldTransform();
+
+      this.room.setRoomFocusDim(false);
+      this.room.typewriter.setTypingModeLights(false);
+      audio?.playPaperFeed(0.45);
+
+      const tl = gsap.timeline({
+        onComplete: () => {
+          this.activePaper.group.visible = false;
+          this.activePaper.resetDeform({ rollProgress: 0, foldBottom: 0, foldTop: 0, flutter: 0 });
+          this.syncOrbitFromCamera();
+          this.isTransitioning = false;
+          this.activeTimeline = null;
+          resolve();
+        },
+      });
+
+      // Stage 1: Roll out & float forward to mid-air above desk
+      tl.to(
+        this.activePaper.group.position,
+        {
+          x: slot.pos.x + 0.14,
+          y: DESK_TOP_Y + 0.58,
+          z: slot.pos.z + 0.18,
+          duration: 0.48,
+          ease: 'power2.out',
+        },
+        0,
+      );
+      tl.to(
+        this.activePaper.group.rotation,
+        {
+          x: -0.25,
+          y: 0.12,
+          z: 0,
+          duration: 0.48,
+          ease: 'power2.out',
+        },
+        0,
+      );
+      tl.to(
+        this.room.typewriter.platenMesh.rotation,
+        { x: '-=4.0', duration: 0.48, ease: 'power2.out' },
+        0,
+      );
+
+      // Stage 2: Fold bottom third then top third cleanly into thirds
+      tl.add(() => audio?.playPaperFold(), 0.48);
+      tl.to(
+        this.activePaper.deform,
+        {
+          foldBottom: 1,
+          duration: 0.36,
+          ease: 'power2.inOut',
+          onUpdate: () => this.activePaper.applyDeformation(),
+        },
+        0.48,
+      );
+      tl.add(() => audio?.playPaperFold(), 0.72);
+      tl.to(
+        this.activePaper.deform,
+        {
+          foldTop: 1,
+          duration: 0.36,
+          ease: 'power2.inOut',
+          onUpdate: () => this.activePaper.applyDeformation(),
+        },
+        0.72,
+      );
+
+      // Flip mid-air so stamped outside flap faces upward as it lands
+      tl.to(
+        this.activePaper.group.rotation,
+        {
+          x: Math.PI / 2,
+          y: -0.07,
+          z: 0,
+          duration: 0.65,
+          ease: 'power3.inOut',
+        },
+        0.88,
+      );
+      tl.to(
+        this.activePaper.group.position,
+        {
+          x: destPos.x,
+          y: destPos.y + 0.015,
+          z: destPos.z,
+          duration: 0.65,
+          ease: 'power3.inOut',
+        },
+        0.92,
+      );
+      tl.add(() => audio?.playPaperRustle(), 1.15);
+
+      // Simultaneous smooth orbit back to desk view
+      this.tweenCameraTo(tl, 'desk', 1.48, 0.06);
+      this.activeTimeline = tl;
+    });
+  }
+
+  /** Continuous 3D shot: Lift folded doc from right pile -> unfold -> feed into typewriter */
+  public reopenFoldedPaper(
+    docId: string,
+    frontCanvas: HTMLCanvasElement,
+    backFlapCanvas: HTMLCanvasElement,
+    audio?: TypewriterAudioEngine,
+  ): Promise<PaperScreenRect> {
+    return new Promise((resolve) => {
+      this.killActiveTimeline();
+      this.isTransitioning = true;
+      this.room.setHoverHit(null);
+      this.hoveredHit = null;
+      this.callbacks.onPaperRectChange?.(null);
+
+      const startPos = this.room.getFiledDocWorldPos(docId);
+      const slot = this.getSlotWorldTransform();
+      const slotEuler = this.getSlotWorldEuler();
+
+      this.room.setFiledDocHidden(docId);
+
+      gsap.set(this.room.typewriter.carriageGroup.position, { x: 0.04 });
+      gsap.set(this.room.typewriter.guideSliderGroup.position, { x: -0.1 });
+
+      this.activePaper.setFrontCanvas(frontCanvas);
+      this.activePaper.setBackCanvas(backFlapCanvas);
+      this.activePaper.group.visible = true;
+      this.activePaper.group.position.copy(startPos);
+      this.activePaper.group.rotation.set(Math.PI / 2, -0.07, 0);
+      this.activePaper.resetDeform({ rollProgress: 0, foldBottom: 1, foldTop: 1, flutter: 0 });
+
+      this.room.setRoomFocusDim(true);
+      this.room.typewriter.setTypingModeLights(true);
+
+      audio?.playPaperRustle();
+
+      const tl = gsap.timeline({
+        onComplete: () => {
+          this.activePaper.resetDeform({ rollProgress: 0, foldBottom: 0, foldTop: 0, flutter: 0 });
+          this.syncOrbitFromCamera();
+          this.isTransitioning = false;
+          this.activeTimeline = null;
+          const rect = this.getPaperScreenRect()!;
+          this.callbacks.onPaperRectChange?.(rect);
+          resolve(rect);
+        },
+      });
+
+      // Stage 1: Lift folded letter to mid-air & turn front toward camera
+      tl.to(
+        this.activePaper.group.position,
+        {
+          x: (startPos.x + slot.pos.x) * 0.45,
+          y: DESK_TOP_Y + 0.56,
+          z: slot.pos.z + 0.16,
+          duration: 0.52,
+          ease: 'power2.out',
+        },
+        0,
+      );
+      tl.to(
+        this.activePaper.group.rotation,
+        {
+          x: -0.22,
+          y: 0,
+          z: 0,
+          duration: 0.55,
+          ease: 'power2.inOut',
+        },
+        0.05,
+      );
+
+      // Stage 2: Unfold both creases cleanly
+      tl.add(() => audio?.playPaperFold(), 0.36);
+      tl.to(
+        this.activePaper.deform,
+        {
+          foldTop: 0,
+          duration: 0.34,
+          ease: 'power2.inOut',
+          onUpdate: () => this.activePaper.applyDeformation(),
+        },
+        0.36,
+      );
+      tl.to(
+        this.activePaper.deform,
+        {
+          foldBottom: 0,
+          duration: 0.34,
+          ease: 'power2.inOut',
+          onUpdate: () => this.activePaper.applyDeformation(),
+        },
+        0.52,
+      );
+
+      // Stage 3: Feed and roll smoothly into typewriter
+      tl.add(() => audio?.playPaperFeed(0.55), 0.78);
+      tl.to(
+        this.activePaper.group.position,
+        {
+          x: slot.pos.x,
+          y: slot.pos.y,
+          z: slot.pos.z,
+          duration: 0.58,
+          ease: 'power3.inOut',
+        },
+        0.78,
+      );
+      tl.to(
+        this.activePaper.group.rotation,
+        {
+          x: slotEuler.x,
+          y: slotEuler.y,
+          z: slotEuler.z,
+          duration: 0.58,
+          ease: 'power3.inOut',
+        },
+        0.78,
+      );
+      tl.to(
+        this.activePaper.deform,
+        {
+          rollProgress: 0.7,
+          duration: 0.28,
+          yoyo: true,
+          repeat: 1,
+          onUpdate: () => this.activePaper.applyDeformation(),
+        },
+        0.78,
+      );
+      tl.to(
+        this.room.typewriter.platenMesh.rotation,
+        { x: '+=3.8', duration: 0.58, ease: 'power2.inOut' },
+        0.78,
+      );
+
+      // Simultaneous camera zoom into typing view
+      this.tweenCameraTo(tl, 'typing', 1.32, 0.08);
+      this.activeTimeline = tl;
+    });
+  }
+
+  public triggerKeyStrike(seed = 0): void {
+    this.room.typewriter.triggerTypebarStrike(seed);
+  }
+
+  public setCarriageColumn(normX: number): void {
+    this.room.typewriter.setCarriageColumn(normX);
+  }
+
+  public triggerCarriageReturn(): void {
+    this.room.typewriter.triggerCarriageReturn();
+  }
+
+  public rollPlaten(deltaRad: number): void {
+    this.room.typewriter.rollPlaten(deltaRad);
+  }
+
+  public revealHiddenFiledDoc(): void {
+    this.room.setFiledDocHidden(null);
   }
 
   private handleResize = (): void => {
@@ -195,22 +767,18 @@ export class SceneManager {
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
+
+    if (this.cameraMode === 'typing' && !this.isTransitioning) {
+      this.callbacks.onPaperRectChange?.(this.getPaperScreenRect());
+    }
   };
 
   private handlePointerDown = (event: PointerEvent): void => {
     if (event.button !== 0) return;
+    if (this.cameraMode === 'typing' || this.isTransitioning) return;
     this.isDragging = true;
     this.draggedDistance = 0;
-    this.pointerDownPos = { x: event.clientX, y: event.clientY };
     this.lastPointerPos = { x: event.clientX, y: event.clientY };
-    if (this.isTransitioning) {
-      gsap.killTweensOf(this.camera.position);
-      gsap.killTweensOf(this.cameraTarget);
-      const next = toSpherical(this.camera.position, this.cameraTarget);
-      Object.assign(this.currentOrbit, next);
-      Object.assign(this.desiredOrbit, next);
-      this.isTransitioning = false;
-    }
   };
 
   private handlePointerMove = (event: PointerEvent): void => {
@@ -220,7 +788,7 @@ export class SceneManager {
     this.pointerNDC.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
     this.pointerNDC.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
 
-    if (this.isDragging) {
+    if (this.isDragging && this.cameraMode !== 'typing' && !this.isTransitioning) {
       const dx = event.clientX - this.lastPointerPos.x;
       const dy = event.clientY - this.lastPointerPos.y;
       this.draggedDistance += Math.hypot(dx, dy);
@@ -247,16 +815,21 @@ export class SceneManager {
     if (!this.isDragging) return;
     this.isDragging = false;
 
-    if (this.draggedDistance < 6 && this.hoveredProp) {
-      this.callbacks.onSelectProp?.(this.hoveredProp);
+    if (this.draggedDistance < 6 && this.hoveredHit) {
+      this.callbacks.onSelectHit?.(this.hoveredHit);
     }
 
-    this.renderer.domElement.style.cursor = this.hoveredProp ? 'pointer' : 'grab';
+    this.renderer.domElement.style.cursor =
+      this.cameraMode === 'typing'
+        ? 'default'
+        : this.hoveredHit
+          ? 'pointer'
+          : 'grab';
   };
 
   private handleWheel = (event: WheelEvent): void => {
+    if (this.cameraMode === 'typing' || this.isTransitioning) return;
     event.preventDefault();
-    if (this.isTransitioning) return;
     this.desiredOrbit.radius = clamp(
       this.desiredOrbit.radius + event.deltaY * 0.0022,
       1.05,
@@ -280,33 +853,52 @@ export class SceneManager {
     }
   };
 
+  private extractHit(obj: THREE.Object3D): HoverHit {
+    const kind = obj.userData.interactive as string | undefined;
+    if (kind === 'blank-stack') {
+      return { kind: 'blank-stack' };
+    }
+    if (kind === 'filed-doc' && typeof obj.userData.documentId === 'string') {
+      return {
+        kind: 'filed-doc',
+        documentId: obj.userData.documentId,
+        fileNumber: (obj.userData.fileNumber as number | undefined) ?? 1,
+        title: (obj.userData.title as string | undefined) ?? 'Untitled',
+      };
+    }
+    return null;
+  }
+
+  private sameHit(a: HoverHit, b: HoverHit): boolean {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    if (a.kind !== b.kind) return false;
+    if (a.kind === 'filed-doc' && b.kind === 'filed-doc') {
+      return a.documentId === b.documentId;
+    }
+    return true;
+  }
+
   private updateRaycastAndTorch(): void {
     this.raycaster.setFromCamera(this.pointerNDC, this.camera);
 
-    // Interactive props hover detection
-    const propHits = this.raycaster.intersectObjects(this.room.interactiveRoots, true);
-    const nextProp =
-      propHits.length > 0
-        ? ((propHits[0].object.userData.interactive as InteractivePropId | undefined) ??
-          null)
-        : null;
+    if (this.cameraMode !== 'typing' && !this.isTransitioning) {
+      const propHits = this.raycaster.intersectObjects(this.room.interactiveRoots, true);
+      const nextHit = propHits.length > 0 ? this.extractHit(propHits[0].object) : null;
 
-    if (nextProp !== this.hoveredProp) {
-      this.hoveredProp = nextProp;
-      this.room.setHoverTarget(nextProp);
-      this.callbacks.onHoverProp?.(nextProp);
-    }
-    if (!this.isDragging) {
-      this.renderer.domElement.style.cursor = nextProp ? 'pointer' : 'grab';
+      if (!this.sameHit(nextHit, this.hoveredHit)) {
+        this.hoveredHit = nextHit;
+        this.room.setHoverHit(nextHit);
+        this.callbacks.onHoverHit?.(nextHit);
+      }
+      if (!this.isDragging) {
+        this.renderer.domElement.style.cursor = nextHit ? 'pointer' : 'grab';
+      }
     }
 
-    // Cursor torch raycast against room geometry
     const roomHits = this.raycaster.intersectObject(this.room.group, true);
     if (roomHits.length > 0) {
-      const hit = roomHits[0];
-      const offset = hit.point
-        .clone()
-        .lerp(this.camera.position, 0.24);
+      const offset = roomHits[0].point.clone().lerp(this.camera.position, 0.24);
       offset.y = Math.max(offset.y, DESK_TOP_Y + 0.14);
       this.torchTargetPos.copy(offset);
     } else {
@@ -323,11 +915,9 @@ export class SceneManager {
 
     const elapsed = this.clockTimer.getElapsedTime();
 
-    // Gentle overhead lamp sway
     this.room.lampPivot.rotation.z = Math.sin(elapsed * 0.65) * 0.018;
     this.room.lampPivot.rotation.x = Math.cos(elapsed * 0.48) * 0.01;
 
-    // Live analog wall clock synced to local system time
     const now = new Date();
     const sec = now.getSeconds();
     if (sec !== this.lastClockSecond) {
@@ -335,11 +925,9 @@ export class SceneManager {
       this.room.clock.update(now);
     }
 
-    // Smooth cursor torch follow
     this.torchLight.position.lerp(this.torchTargetPos, 0.11);
 
-    // Damped clamped orbit updates (when not inside a GSAP camera glide)
-    if (!this.isTransitioning) {
+    if (!this.isTransitioning && this.cameraMode !== 'typing') {
       const damp = 0.09;
       this.currentOrbit.radius += (this.desiredOrbit.radius - this.currentOrbit.radius) * damp;
       this.currentOrbit.theta += (this.desiredOrbit.theta - this.currentOrbit.theta) * damp;
@@ -353,7 +941,6 @@ export class SceneManager {
       const offset = new THREE.Vector3().setFromSpherical(spherical);
       this.camera.position.copy(this.cameraTarget).add(offset);
 
-      // Keep camera cleanly inside room walls & above desktop
       this.camera.position.x = clamp(this.camera.position.x, -3.1, 3.1);
       this.camera.position.z = clamp(this.camera.position.z, -2.5, 3.1);
       this.camera.position.y = clamp(this.camera.position.y, DESK_TOP_Y + 0.18, 2.85);
@@ -370,9 +957,7 @@ export class SceneManager {
       this.rafId = null;
     }
 
-    gsap.killTweensOf(this.camera.position);
-    gsap.killTweensOf(this.cameraTarget);
-
+    this.killActiveTimeline();
     this.resizeObserver.disconnect();
 
     const dom = this.renderer.domElement;
@@ -382,6 +967,8 @@ export class SceneManager {
     dom.removeEventListener('wheel', this.handleWheel);
     dom.removeEventListener('webglcontextlost', this.handleContextLost);
     dom.removeEventListener('webglcontextrestored', this.handleContextRestored);
+
+    this.activePaper.dispose();
 
     const disposedTextures = new Set<THREE.Texture>();
     const disposedMaterials = new Set<THREE.Material>();

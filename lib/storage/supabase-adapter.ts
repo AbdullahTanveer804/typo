@@ -218,4 +218,22 @@ export class SupabaseStorageRepository implements StorageRepository {
     }
     return { path: uploaded.path };
   }
+
+  async downloadMedia(
+    path: string,
+  ): Promise<{ data: Uint8Array; contentType: string } | null> {
+    const { data, error } = await this.client.storage
+      .from(MEDIA_BUCKET)
+      .download(path);
+
+    if (error || !data) {
+      return null;
+    }
+
+    const arrayBuf = await data.arrayBuffer();
+    return {
+      data: new Uint8Array(arrayBuf),
+      contentType: data.type || 'application/octet-stream',
+    };
+  }
 }

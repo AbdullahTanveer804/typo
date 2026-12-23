@@ -97,4 +97,8 @@ export interface StorageRepository {
     data: Uint8Array | Buffer,
     contentType: string,
   ): Promise<{ path: string }>;
+
+  downloadMedia?(
+    path: string,
+  ): Promise<{ data: Uint8Array; contentType: string } | null>;
 }

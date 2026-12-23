@@ -1,4 +1,8 @@
+import gsap from 'gsap';
 import * as THREE from 'three';
+import type { DocumentRecord } from '@/lib/storage/types';
+import { formatArchivalDate } from '@/lib/documents/schema';
+import { renderFoldedFlapCanvas } from '@/lib/documents/paper-canvas';
 import { buildAnalogClock, type WallClockRig } from './clock';
 import {
   createClassifiedFolderTexture,
@@ -12,6 +16,11 @@ import { buildTypewriter, type TypewriterRig } from './typewriter';
 
 export const DESK_TOP_Y = 0.78;
 
+export type HoverHit =
+  | { kind: 'blank-stack' }
+  | { kind: 'filed-doc'; documentId: string; fileNumber: number; title: string }
+  | null;
+
 export interface RoomRig {
   group: THREE.Group;
   typewriter: TypewriterRig;
@@ -19,15 +28,33 @@ export interface RoomRig {
   lampPivot: THREE.Group;
   blankStackGroup: THREE.Group;
   filedStackGroup: THREE.Group;
-  updateFiledStack: (count: number) => void;
-  setHoverTarget: (target: 'blank-stack' | 'filed-stack' | null) => void;
+  updateFiledDocuments: (docs: DocumentRecord[]) => void;
+  setHoverHit: (hit: HoverHit) => void;
+  getBlankStackTopWorldPos: () => THREE.Vector3;
+  getFiledDocWorldPos: (docId?: string) => THREE.Vector3;
+  setFiledDocHidden: (docId: string | null) => void;
+  setRoomFocusDim: (dimmed: boolean) => void;
   interactiveRoots: THREE.Object3D[];
 }
 
-function tagInteractive(obj: THREE.Object3D, id: 'blank-stack' | 'filed-stack') {
+function tagInteractive(
+  obj: THREE.Object3D,
+  id: 'blank-stack' | 'filed-doc',
+  meta?: { documentId: string; fileNumber: number; title: string },
+) {
   obj.userData.interactive = id;
+  if (meta) {
+    obj.userData.documentId = meta.documentId;
+    obj.userData.fileNumber = meta.fileNumber;
+    obj.userData.title = meta.title;
+  }
   obj.traverse((child) => {
     child.userData.interactive = id;
+    if (meta) {
+      child.userData.documentId = meta.documentId;
+      child.userData.fileNumber = meta.fileNumber;
+      child.userData.title = meta.title;
+    }
   });
 }
 
@@ -494,28 +521,37 @@ export function buildWW2Room(): RoomRig {
   const dynamicFilesContainer = new THREE.Group();
   filedStackGroup.add(dynamicFilesContainer);
 
-  const folderTopTex = createClassifiedFolderTexture('FILED');
-  const folderTopMat = new THREE.MeshStandardMaterial({
-    map: folderTopTex,
-    roughness: 0.84,
-    metalness: 0.02,
-    emissive: new THREE.Color(0xdcb466),
-    emissiveIntensity: 0,
-  });
+  const foldedDocMeshes = new Map<string, THREE.Mesh>();
+  const foldedDocTextures = new Map<string, THREE.CanvasTexture>();
+  let hoveredDocId: string | null = null;
 
-  const updateFiledStack = (count: number) => {
+  const disposeDynamicFiles = () => {
     while (dynamicFilesContainer.children.length > 0) {
       const child = dynamicFilesContainer.children.pop()!;
       if (child instanceof THREE.Mesh) {
         child.geometry.dispose();
+        const mat = child.material;
+        if (mat instanceof THREE.MeshStandardMaterial) {
+          mat.map?.dispose();
+          mat.dispose();
+        }
       }
     }
+    foldedDocMeshes.clear();
+    foldedDocTextures.clear();
+    hoveredDocId = null;
+  };
 
-    const visibleCount = Math.min(Math.max(0, count), 18);
-    if (visibleCount === 0) {
-      // Subtle empty marker card at bottom of tray
+  const updateFiledDocuments = (docs: DocumentRecord[]) => {
+    disposeDynamicFiles();
+
+    // Sort oldest at bottom -> newest on top
+    const ordered = [...docs].sort((a, b) => a.file_number - b.file_number);
+    const slice = ordered.slice(-18);
+
+    if (slice.length === 0) {
       const emptyCard = new THREE.Mesh(
-        new THREE.BoxGeometry(0.24, 0.002, 0.28),
+        new THREE.BoxGeometry(0.24, 0.002, 0.14),
         new THREE.MeshStandardMaterial({
           color: 0x2a2117,
           roughness: 0.95,
@@ -525,31 +561,58 @@ export function buildWW2Room(): RoomRig {
       );
       emptyCard.position.y = 0.013;
       dynamicFilesContainer.add(emptyCard);
-      tagInteractive(filedStackGroup, 'filed-stack');
       return;
     }
 
-    for (let i = 0; i < visibleCount; i++) {
-      const isTop = i === visibleCount - 1;
+    slice.forEach((doc, i) => {
+      const flapCanvas = renderFoldedFlapCanvas({
+        fileNumber: doc.file_number,
+        dateStr: formatArchivalDate(doc.updated_at || doc.created_at),
+        firstLine: doc.first_line || doc.title || 'Untitled dispatch',
+      });
+      const flapTex = new THREE.CanvasTexture(flapCanvas);
+      flapTex.colorSpace = THREE.SRGBColorSpace;
+      flapTex.anisotropy = 4;
+      flapTex.needsUpdate = true;
+      foldedDocTextures.set(doc.id, flapTex);
+
+      const mat = new THREE.MeshStandardMaterial({
+        map: flapTex,
+        roughness: 0.84,
+        metalness: 0.02,
+        emissive: new THREE.Color(0xdcb466),
+        emissiveIntensity: 0,
+      });
+
+      const isTop = i === slice.length - 1;
+      const baseY = 0.018 + i * 0.0135;
+      // Tri-folded letter proportions: wide & roughly 1/3 height
       const folder = new THREE.Mesh(
-        new THREE.BoxGeometry(0.255, 0.011, 0.305),
-        isTop ? folderTopMat : filedHighlightMat,
+        new THREE.BoxGeometry(0.265, 0.0115, 0.145),
+        mat,
       );
       folder.position.set(
-        Math.sin(i * 2.3) * 0.008,
-        0.018 + i * 0.0125,
-        Math.cos(i * 1.9) * 0.006,
+        Math.sin(i * 2.3) * 0.009,
+        baseY,
+        Math.cos(i * 1.9) * 0.008,
       );
-      folder.rotation.y = ((i % 5) - 2) * 0.03;
+      folder.rotation.y = ((i % 5) - 2) * 0.032;
       folder.castShadow = isTop;
       folder.receiveShadow = true;
+      folder.userData.baseY = baseY;
+
+      tagInteractive(folder, 'filed-doc', {
+        documentId: doc.id,
+        fileNumber: doc.file_number,
+        title: doc.title,
+      });
+
+      foldedDocMeshes.set(doc.id, folder);
       dynamicFilesContainer.add(folder);
-    }
-    tagInteractive(filedStackGroup, 'filed-stack');
+    });
   };
 
-  updateFiledStack(0);
-  tagInteractive(filedStackGroup, 'filed-stack');
+  updateFiledDocuments([]);
 
   // --- Desk props: Rotary phone, chipped mug, stamped secret manila folder ---
   const phone = buildRotaryPhone();
@@ -778,16 +841,65 @@ export function buildWW2Room(): RoomRig {
   group.add(hemi);
 
   // Hover highlight controller
-  const setHoverTarget = (target: 'blank-stack' | 'filed-stack' | null) => {
-    const isBlank = target === 'blank-stack';
-    const isFiled = target === 'filed-stack';
-
+  const setHoverHit = (hit: HoverHit) => {
+    const isBlank = hit?.kind === 'blank-stack';
     blankSheetMat.emissiveIntensity = isBlank ? 0.28 : 0;
     blankStackGroup.position.y = DESK_TOP_Y + (isBlank ? 0.012 : 0);
 
-    filedHighlightMat.emissiveIntensity = isFiled ? 0.24 : 0;
-    folderTopMat.emissiveIntensity = isFiled ? 0.26 : 0;
-    filedStackGroup.position.y = DESK_TOP_Y + (isFiled ? 0.01 : 0);
+    const nextDocId = hit?.kind === 'filed-doc' ? hit.documentId : null;
+    if (hoveredDocId && hoveredDocId !== nextDocId) {
+      const prev = foldedDocMeshes.get(hoveredDocId);
+      if (prev) {
+        const mat = prev.material as THREE.MeshStandardMaterial;
+        mat.emissiveIntensity = 0;
+        const baseY = (prev.userData.baseY as number | undefined) ?? prev.position.y;
+        prev.position.y = baseY;
+      }
+    }
+    if (nextDocId) {
+      const target = foldedDocMeshes.get(nextDocId);
+      if (target) {
+        const mat = target.material as THREE.MeshStandardMaterial;
+        mat.emissiveIntensity = 0.32;
+        const baseY = (target.userData.baseY as number | undefined) ?? target.position.y;
+        target.position.y = baseY + 0.016;
+      }
+    }
+    hoveredDocId = nextDocId;
+  };
+
+  const getBlankStackTopWorldPos = (): THREE.Vector3 => {
+    const pos = new THREE.Vector3(0, 0.052, 0);
+    blankStackGroup.localToWorld(pos);
+    return pos;
+  };
+
+  const getFiledDocWorldPos = (docId?: string): THREE.Vector3 => {
+    if (docId) {
+      const mesh = foldedDocMeshes.get(docId);
+      if (mesh) {
+        const wp = new THREE.Vector3();
+        mesh.getWorldPosition(wp);
+        return wp;
+      }
+    }
+    const topY = 0.024 + Math.min(foldedDocMeshes.size, 18) * 0.0135;
+    const wp = new THREE.Vector3(0, topY, 0);
+    filedStackGroup.localToWorld(wp);
+    return wp;
+  };
+
+  const setFiledDocHidden = (docId: string | null) => {
+    for (const [id, mesh] of foldedDocMeshes.entries()) {
+      mesh.visible = id !== docId;
+    }
+  };
+
+  const setRoomFocusDim = (dimmed: boolean) => {
+    gsap.to(spotLight, { intensity: dimmed ? 7.5 : 14, duration: 0.9, ease: 'power2.inOut' });
+    gsap.to(lampBounce, { intensity: dimmed ? 1.0 : 2.2, duration: 0.9, ease: 'power2.inOut' });
+    gsap.to(wallFill, { intensity: dimmed ? 0.9 : 2.8, duration: 0.9, ease: 'power2.inOut' });
+    gsap.to(hemi, { intensity: dimmed ? 0.22 : 0.42, duration: 0.9, ease: 'power2.inOut' });
   };
 
   return {
@@ -797,8 +909,12 @@ export function buildWW2Room(): RoomRig {
     lampPivot,
     blankStackGroup,
     filedStackGroup,
-    updateFiledStack,
-    setHoverTarget,
-    interactiveRoots: [blankStackGroup, filedStackGroup],
+    updateFiledDocuments,
+    setHoverHit,
+    getBlankStackTopWorldPos,
+    getFiledDocWorldPos,
+    setFiledDocHidden,
+    setRoomFocusDim,
+    interactiveRoots: [blankStackGroup, dynamicFilesContainer],
   };
 }

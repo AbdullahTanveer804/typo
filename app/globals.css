@@ -48,3 +48,45 @@ dialog::backdrop {
 .animate-typo-shake {
   animation: typo-shake 0.36s ease-in-out;
 }
+
+/* Archival paper & typewriter ink styling */
+.typo-paper-grain {
+  background-image:
+    radial-gradient(ellipse at center, rgba(255, 250, 232, 0.25) 0%, rgba(168, 134, 78, 0.14) 100%),
+    repeating-linear-gradient(
+      0deg,
+      rgba(90, 68, 36, 0.018) 0px,
+      rgba(90, 68, 36, 0.018) 1px,
+      transparent 1px,
+      transparent 4px
+    );
+}
+
+.typo-editable:empty::before {
+  content: attr(data-placeholder);
+  color: rgba(110, 88, 56, 0.45);
+  pointer-events: none;
+}
+
+.typo-bold {
+  font-weight: 700;
+  text-shadow: 0.65px 0.3px 0 rgba(22, 16, 10, 0.55);
+}
+
+.typo-highlight {
+  background: rgba(218, 178, 72, 0.36);
+  color: inherit;
+  padding: 0 2px;
+}
+
+.typo-retro-photo {
+  filter: sepia(0.58) contrast(1.08) brightness(0.92) saturate(0.75);
+}
+
+.typo-retro-vignette {
+  background: radial-gradient(
+    ellipse at center,
+    rgba(0, 0, 0, 0) 56%,
+    rgba(36, 24, 12, 0.45) 100%
+  );
+}
