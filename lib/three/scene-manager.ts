@@ -78,6 +78,8 @@ export class SceneManager {
   private resizeObserver: ResizeObserver;
   private isTransitioning = false;
   private isDragging = false;
+  private isTouchDevice = false;
+  private reducedMotion = false;
   private lastPointerPos = { x: 0, y: 0 };
   private draggedDistance = 0;
   private hoveredHit: HoverHit = null;
@@ -90,12 +92,18 @@ export class SceneManager {
 
     const width = Math.max(container.clientWidth, 1);
     const height = Math.max(container.clientHeight, 1);
+    const isMobile = width < 768;
+    this.isTouchDevice =
+      typeof window !== 'undefined' &&
+      (window.matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window);
 
     this.renderer = new THREE.WebGLRenderer({
-      antialias: true,
+      antialias: !isMobile,
       powerPreference: 'high-performance',
     });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setPixelRatio(
+      Math.min(window.devicePixelRatio || 1, isMobile ? 1.5 : 2),
+    );
     this.renderer.setSize(width, height);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -112,15 +120,20 @@ export class SceneManager {
     this.scene.background = new THREE.Color(0x0c0a08);
     this.scene.fog = new THREE.FogExp2(0x100d0a, 0.085);
 
-    this.camera = new THREE.PerspectiveCamera(46, width / height, 0.05, 25);
+    const aspect = width / height;
+    const baseFov = aspect < 0.78 ? 56 : 46;
+    this.camera = new THREE.PerspectiveCamera(baseFov, aspect, 0.05, 25);
     this.camera.position.set(...CAMERA_PRESETS.establishing.pos);
+    if (aspect < 0.78) {
+      this.camera.position.z += 0.72;
+    }
     this.camera.lookAt(this.cameraTarget);
 
     this.currentOrbit = toSpherical(this.camera.position, this.cameraTarget);
     this.desiredOrbit = { ...this.currentOrbit };
 
-    // Build WWII secret files room & animated active paper
-    this.room = buildWW2Room();
+    // Build WWII secret files room & animated active paper (scaled shadow map for mobile GPUs)
+    this.room = buildWW2Room({ shadowMapSize: isMobile ? 512 : 1024 });
     this.scene.add(this.room.group);
 
     this.activePaper = new ActivePaperRig();
@@ -179,6 +192,9 @@ export class SceneManager {
     position = 0,
   ): void {
     const preset = CAMERA_PRESETS[mode];
+    const scaledDur = this.reducedMotion ? Math.max(0.22, duration * 0.3) : duration;
+    const aspect = this.camera.aspect;
+    const portraitZBoost = aspect < 0.78 && mode !== 'typing' ? (mode === 'desk' ? 0.42 : 0.72) : 0;
     this.cameraMode = mode;
     tl.to(
       this.cameraTarget,
@@ -186,7 +202,7 @@ export class SceneManager {
         x: preset.target[0],
         y: preset.target[1],
         z: preset.target[2],
-        duration,
+        duration: scaledDur,
         ease: 'power3.inOut',
       },
       position,
@@ -196,8 +212,8 @@ export class SceneManager {
       {
         x: preset.pos[0],
         y: preset.pos[1],
-        z: preset.pos[2],
-        duration,
+        z: preset.pos[2] + portraitZBoost,
+        duration: scaledDur,
         ease: 'power3.inOut',
         onUpdate: () => {
           this.camera.lookAt(this.cameraTarget);
@@ -205,6 +221,13 @@ export class SceneManager {
       },
       position,
     );
+  }
+
+  public setReducedMotion(enabled: boolean): void {
+    this.reducedMotion = enabled;
+    if (enabled) {
+      this.room.lampPivot.rotation.set(0, 0, 0);
+    }
   }
 
   private syncOrbitFromCamera(): void {
@@ -789,7 +812,9 @@ export class SceneManager {
     if (this.disposed) return;
     const width = Math.max(this.container.clientWidth, 1);
     const height = Math.max(this.container.clientHeight, 1);
-    this.camera.aspect = width / height;
+    const aspect = width / height;
+    this.camera.aspect = aspect;
+    this.camera.fov = aspect < 0.78 ? 56 : 46;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(width, height);
 
@@ -799,8 +824,19 @@ export class SceneManager {
   };
 
   private handlePointerDown = (event: PointerEvent): void => {
-    if (event.button !== 0) return;
+    if (event.button !== 0 && event.pointerType === 'mouse') return;
     if (this.cameraMode === 'typing' || this.isTransitioning) return;
+
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      this.pointerNDC.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+      this.pointerNDC.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+      // On touch devices, raycast on touch-down so single taps hit stacks reliably without hover
+      if (event.pointerType === 'touch') {
+        this.updateRaycastAndTorch();
+      }
+    }
+
     this.isDragging = true;
     this.draggedDistance = 0;
     this.lastPointerPos = { x: event.clientX, y: event.clientY };
@@ -944,8 +980,16 @@ export class SceneManager {
 
     const elapsed = this.clockTimer.getElapsedTime();
 
-    this.room.lampPivot.rotation.z = Math.sin(elapsed * 0.65) * 0.018;
-    this.room.lampPivot.rotation.x = Math.cos(elapsed * 0.48) * 0.01;
+    if (!this.reducedMotion) {
+      this.room.lampPivot.rotation.z = Math.sin(elapsed * 0.65) * 0.018;
+      this.room.lampPivot.rotation.x = Math.cos(elapsed * 0.48) * 0.01;
+      if (this.isTouchDevice && !this.isDragging) {
+        // Gentle ambient torch breathing drift on touch devices without mouse hover
+        this.torchTargetPos.x = Math.sin(elapsed * 0.55) * 0.36;
+        this.torchTargetPos.y = DESK_TOP_Y + 0.44 + Math.cos(elapsed * 0.72) * 0.05;
+        this.torchTargetPos.z = 0.25 + Math.cos(elapsed * 0.42) * 0.14;
+      }
+    }
 
     const now = new Date();
     const sec = now.getSeconds();
@@ -954,7 +998,7 @@ export class SceneManager {
       this.room.clock.update(now);
     }
 
-    this.torchLight.position.lerp(this.torchTargetPos, 0.11);
+    this.torchLight.position.lerp(this.torchTargetPos, this.reducedMotion ? 0.35 : 0.11);
 
     if (!this.isTransitioning && this.cameraMode !== 'typing') {
       const damp = 0.09;

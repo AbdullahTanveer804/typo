@@ -133,9 +133,8 @@ export class ActivePaperRig {
 
     for (let i = 0; i < posAttr.count; i++) {
       const i3 = i * 3;
-      const bx = base[i3];
       const by = base[i3 + 1];
-      let x = bx;
+      const x = base[i3];
       let y = by;
       let z = base[i3 + 2];
 
@@ -143,7 +142,7 @@ export class ActivePaperRig {
       if (flutter !== 0) {
         const vNorm = (by + halfH) / PAPER_HEIGHT;
         z += Math.sin(vNorm * Math.PI * 2) * 0.012 * flutter;
-        z += Math.sin((bx / PAPER_WIDTH) * Math.PI) * 0.008 * flutter;
+        z += Math.sin((x / PAPER_WIDTH) * Math.PI) * 0.008 * flutter;
       }
 
       // 2. Platen wrap curl along bottom quarter of the sheet

@@ -9,7 +9,29 @@ const ALLOWED_TYPES: Record<string, string> = {
   'image/png': 'png',
 };
 
-const MAX_BYTES = 4 * 1024 * 1024; // 4 MB
+const MAX_BYTES = 5 * 1024 * 1024; // 5 MB
+
+function matchesMagicBytes(buffer: Buffer, mimeType: string): boolean {
+  if (buffer.length < 12) return false;
+  if (mimeType === 'image/png') {
+    return (
+      buffer[0] === 0x89 &&
+      buffer[1] === 0x50 &&
+      buffer[2] === 0x4e &&
+      buffer[3] === 0x47
+    );
+  }
+  if (mimeType === 'image/jpeg') {
+    return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  }
+  if (mimeType === 'image/webp') {
+    return (
+      buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  return false;
+}
 
 export async function POST(request: Request) {
   const session = await getSessionFromCookies();
@@ -39,12 +61,18 @@ export async function POST(request: Request) {
 
   if (file.size === 0 || file.size > MAX_BYTES) {
     return NextResponse.json(
-      { error: 'Image must be between 1 byte and 4 MB.' },
+      { error: 'Image must be between 1 byte and 5 MB.' },
       { status: 400 },
     );
   }
 
   const buffer = Buffer.from(await file.arrayBuffer());
+  if (!matchesMagicBytes(buffer, file.type)) {
+    return NextResponse.json(
+      { error: 'Invalid image file signature.' },
+      { status: 400 },
+    );
+  }
 
   try {
     const mode = getStorageMode();
@@ -56,6 +84,7 @@ export async function POST(request: Request) {
           { status: 500 },
         );
       }
+      // Strictly sanitized UUID object key scoped under the authenticated profileId
       const objectPath = `${session.profileId}/${crypto.randomUUID()}.${ext}`;
       await storage.uploadMedia(objectPath, buffer, file.type);
       return NextResponse.json({
@@ -64,7 +93,6 @@ export async function POST(request: Request) {
       });
     }
 
-    // Local fallback: embed compressed data URL so images survive browser refreshes
     const dataUrl = `data:${file.type};base64,${buffer.toString('base64')}`;
     return NextResponse.json({
       url: dataUrl,
@@ -90,6 +118,7 @@ export async function GET(request: Request) {
   if (
     !objectPath ||
     objectPath.includes('..') ||
+    objectPath.includes('\\') ||
     !objectPath.startsWith(`${session.profileId}/`)
   ) {
     return NextResponse.json({ error: 'Not found.' }, { status: 404 });
@@ -109,6 +138,7 @@ export async function GET(request: Request) {
       headers: {
         'Content-Type': result.contentType,
         'Cache-Control': 'private, max-age=3600',
+        'X-Content-Type-Options': 'nosniff',
       },
     });
   } catch (error) {

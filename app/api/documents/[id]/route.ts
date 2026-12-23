@@ -3,6 +3,11 @@ import { getSessionFromCookies } from '@/lib/auth/session';
 import { getStorage, type DocumentStatus } from '@/lib/storage';
 
 const VALID_STATUSES = new Set<DocumentStatus>(['draft', 'filed', 'archived']);
+const MAX_CONTENT_JSON_BYTES = 4.5 * 1024 * 1024;
+
+function isValidDocId(id: string): boolean {
+  return id.length > 0 && id.length <= 80 && !id.includes('..') && !id.includes('/');
+}
 
 interface UpdateDocumentBody {
   title?: unknown;
@@ -22,6 +27,9 @@ export async function GET(
   }
 
   const { id } = await context.params;
+  if (!isValidDocId(id)) {
+    return NextResponse.json({ error: 'Invalid document ID.' }, { status: 400 });
+  }
 
   try {
     const storage = getStorage();
@@ -49,6 +57,9 @@ export async function PATCH(
   }
 
   const { id } = await context.params;
+  if (!isValidDocId(id)) {
+    return NextResponse.json({ error: 'Invalid document ID.' }, { status: 400 });
+  }
 
   let body: UpdateDocumentBody;
   try {
@@ -76,7 +87,14 @@ export async function PATCH(
     typeof body.content_json === 'object' &&
     !Array.isArray(body.content_json)
   ) {
-    patch.content_json = body.content_json as Record<string, unknown>;
+    const candidate = body.content_json as Record<string, unknown>;
+    if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') > MAX_CONTENT_JSON_BYTES) {
+      return NextResponse.json(
+        { error: 'Document payload is too large.' },
+        { status: 413 },
+      );
+    }
+    patch.content_json = candidate;
   }
   if (typeof body.page_count === 'number' && Number.isFinite(body.page_count)) {
     patch.page_count = Math.max(1, Math.min(500, Math.floor(body.page_count)));
@@ -114,6 +132,9 @@ export async function DELETE(
   }
 
   const { id } = await context.params;
+  if (!isValidDocId(id)) {
+    return NextResponse.json({ error: 'Invalid document ID.' }, { status: 400 });
+  }
 
   try {
     const storage = getStorage();

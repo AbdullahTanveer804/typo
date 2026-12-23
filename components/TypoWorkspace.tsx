@@ -9,6 +9,7 @@ import {
   LogOut,
   Volume2,
   VolumeX,
+  ZapOff,
 } from 'lucide-react';
 import { getTypewriterAudio } from '@/lib/audio/typewriterAudio';
 import { renderDocumentToCanvas, renderFoldedFlapCanvas } from '@/lib/documents/paper-canvas';
@@ -66,22 +67,64 @@ export default function TypoWorkspace() {
   const [filesDrawerOpen, setFilesDrawerOpen] = useState(false);
   const [statusToast, setStatusToast] = useState<string | null>(null);
   const [muted, setMuted] = useState<boolean>(() => audio.isMuted());
+  const [reducedMotion, setReducedMotion] = useState(false);
+
+  // Respect system prefers-reduced-motion & load saved manual override without synchronous effect setState
+  useEffect(() => {
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    let nextInitial = mq.matches;
+    try {
+      const saved = window.localStorage.getItem('typo:reduced-motion');
+      if (saved === '1' || saved === '0') {
+        nextInitial = saved === '1';
+      }
+    } catch {
+      // ignore storage errors
+    }
+    const rafId = window.requestAnimationFrame(() => setReducedMotion(nextInitial));
+    const onChange = (e: MediaQueryListEvent) => {
+      try {
+        if (window.localStorage.getItem('typo:reduced-motion')) return;
+      } catch {
+        // ignore
+      }
+      setReducedMotion(e.matches);
+    };
+    mq.addEventListener('change', onChange);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      mq.removeEventListener('change', onChange);
+    };
+  }, []);
+
+  const toggleReducedMotion = () => {
+    setReducedMotion((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('typo:reduced-motion', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
 
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const [activeFileNumber, setActiveFileNumber] = useState<number | null>(null);
+  const [editorSessionKey, setEditorSessionKey] = useState(0);
   const [activeContent, setActiveContent] = useState<DocumentContent>({
     version: 1,
     blocks: [{ id: 'init-blank', type: 'paragraph', runs: [{ text: '' }] }],
   });
   const [paperRect, setPaperRect] = useState<PaperScreenRect | null>(null);
-  const [saveStatus, setSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('idle');
+  const [saveStatus, setSaveStatus] = useState<'idle' | 'local' | 'saving' | 'saved' | 'error'>('idle');
 
   const activeTheme = useMemo(() => resolveTheme(activeThemeId), [activeThemeId]);
 
   const latestContentRef = useRef<DocumentContent>(activeContent);
   const activeDocIdRef = useRef<string | null>(null);
   const activeFileNumRef = useRef<number | null>(null);
-  const autosaveTimerRef = useRef<number | null>(null);
+  const lastSavedJsonRef = useRef<string | null>(null);
   const savePromiseRef = useRef<Promise<DocumentRecord | null> | null>(null);
 
   useEffect(() => {
@@ -255,6 +298,12 @@ export default function TypoWorkspace() {
         return null;
       }
 
+      const serialized = JSON.stringify(contentToSave);
+      if (activeDocIdRef.current && lastSavedJsonRef.current === serialized) {
+        setSaveStatus('saved');
+        return null;
+      }
+
       const doSave = async (): Promise<DocumentRecord | null> => {
         setSaveStatus('saving');
         const { title, firstLine } = extractTitleAndFirstLine(
@@ -302,6 +351,7 @@ export default function TypoWorkspace() {
 
           activeDocIdRef.current = data.document.id;
           activeFileNumRef.current = data.document.file_number;
+          lastSavedJsonRef.current = serialized;
           setActiveDocId(data.document.id);
           setActiveFileNumber(data.document.file_number);
           setSaveStatus('saved');
@@ -309,10 +359,7 @@ export default function TypoWorkspace() {
           if (activeProfile) {
             try {
               window.localStorage.removeItem(getDraftCacheKey(activeProfile.id, null));
-              window.localStorage.setItem(
-                getDraftCacheKey(activeProfile.id, data.document.id),
-                JSON.stringify(contentToSave),
-              );
+              window.localStorage.removeItem(getDraftCacheKey(activeProfile.id, data.document.id));
             } catch {
               // ignore storage quota errors
             }
@@ -339,6 +386,7 @@ export default function TypoWorkspace() {
       const content = latestContentRef.current;
       if (isDocumentEmpty(content)) return;
       const existingId = activeDocIdRef.current;
+      if (existingId && lastSavedJsonRef.current === JSON.stringify(content)) return;
       const { title, firstLine } = extractTitleAndFirstLine(
         content,
         activeFileNumRef.current ?? undefined,
@@ -362,11 +410,12 @@ export default function TypoWorkspace() {
     return () => window.removeEventListener('beforeunload', handleUnload);
   }, [phase]);
 
+  // Editing stays 100% local in memory + localStorage; API only runs on Fold/Close or tab unload.
   const handleContentChange = useCallback(
     (next: DocumentContent) => {
       latestContentRef.current = next;
       setActiveContent(next);
-      setSaveStatus(isDocumentEmpty(next) ? 'idle' : 'saving');
+      setSaveStatus(isDocumentEmpty(next) ? 'idle' : 'local');
 
       if (activeProfile) {
         try {
@@ -378,17 +427,8 @@ export default function TypoWorkspace() {
           // ignore
         }
       }
-
-      if (autosaveTimerRef.current !== null) {
-        window.clearTimeout(autosaveTimerRef.current);
-      }
-      autosaveTimerRef.current = window.setTimeout(() => {
-        if (!isDocumentEmpty(next)) {
-          void persistDocument(next);
-        }
-      }, 1500);
     },
-    [activeProfile, persistDocument],
+    [activeProfile],
   );
 
   const handleOpenNewPaper = useCallback(async () => {
@@ -402,8 +442,10 @@ export default function TypoWorkspace() {
     latestContentRef.current = empty;
     activeDocIdRef.current = null;
     activeFileNumRef.current = null;
+    lastSavedJsonRef.current = null;
     setActiveDocId(null);
     setActiveFileNumber(null);
+    setEditorSessionKey((k) => k + 1);
     setActiveContent(empty);
     setSaveStatus('idle');
 
@@ -439,8 +481,10 @@ export default function TypoWorkspace() {
         latestContentRef.current = parsed;
         activeDocIdRef.current = doc.id;
         activeFileNumRef.current = doc.file_number;
+        lastSavedJsonRef.current = JSON.stringify(parsed);
         setActiveDocId(doc.id);
         setActiveFileNumber(doc.file_number);
+        setEditorSessionKey((k) => k + 1);
         setActiveContent(parsed);
         setSaveStatus('saved');
 
@@ -485,10 +529,6 @@ export default function TypoWorkspace() {
 
   const handleCloseActiveDocument = useCallback(async () => {
     if (phase !== 'typing' || !roomRef.current) return;
-    if (autosaveTimerRef.current !== null) {
-      window.clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = null;
-    }
 
     audio.unlock();
     const content = latestContentRef.current;
@@ -503,8 +543,18 @@ export default function TypoWorkspace() {
         await fetch(`/api/documents/${existingId}`, { method: 'DELETE' }).catch(() => {});
         await fetchDocuments();
       }
+      if (activeProfile) {
+        try {
+          window.localStorage.removeItem(getDraftCacheKey(activeProfile.id, existingId));
+        } catch {
+          // ignore
+        }
+      }
       roomRef.current.revealHiddenFiledDoc();
       await roomRef.current.closeEmptyPaper(audio);
+      activeDocIdRef.current = null;
+      activeFileNumRef.current = null;
+      lastSavedJsonRef.current = null;
       setActiveDocId(null);
       setActiveFileNumber(null);
       setSaveStatus('idle');
@@ -533,12 +583,15 @@ export default function TypoWorkspace() {
     roomRef.current.revealHiddenFiledDoc();
     await fetchDocuments();
 
+    activeDocIdRef.current = null;
+    activeFileNumRef.current = null;
+    lastSavedJsonRef.current = null;
     setActiveDocId(null);
     setActiveFileNumber(null);
     setSaveStatus('idle');
     setPhase('desk');
     showToast(`${formatFileNumber(finalFileNum)} folded and filed.`);
-  }, [activeTheme, audio, documents.length, fetchDocuments, persistDocument, phase, showToast]);
+  }, [activeProfile, activeTheme, audio, documents.length, fetchDocuments, persistDocument, phase, showToast]);
 
   const handleUnlocked = useCallback(
     async (profile: PublicProfile) => {
@@ -603,13 +656,14 @@ export default function TypoWorkspace() {
     phase === 'auth' ? 'establishing' : phase === 'desk' ? 'desk' : 'typing';
 
   return (
-    <main className="relative h-screen w-screen overflow-hidden">
+    <main className="relative h-[100dvh] w-screen overflow-hidden">
       <div className="no-print">
         <TypewriterRoom
           ref={roomRef}
           cameraMode={cameraMode}
           documents={documents}
           theme={activeTheme}
+          reducedMotion={reducedMotion}
           onHoverHit={setHoveredHit}
           onSelectHit={handleSelectHit}
           onPaperRectChange={(rect) => {
@@ -619,7 +673,7 @@ export default function TypoWorkspace() {
       </div>
 
       {/* Top HUD */}
-      <div className="no-print pointer-events-none fixed inset-x-0 top-0 z-30 flex items-start justify-between p-4 sm:p-5">
+      <div className="no-print pointer-events-none fixed inset-x-0 top-0 z-30 flex items-start justify-between gap-2 p-2.5 sm:p-5">
         <div className="flex flex-col items-start gap-2">
           {phase !== 'typing' && storageMode === 'local' && (
             <span
@@ -696,11 +750,27 @@ export default function TypoWorkspace() {
 
           <button
             type="button"
+            onClick={toggleReducedMotion}
+            aria-label={reducedMotion ? 'Enable full motion animations' : 'Enable reduced motion mode'}
+            aria-pressed={reducedMotion}
+            title={reducedMotion ? 'Reduced motion ON (click for full motion)' : 'Reduce motion'}
+            className="inline-flex h-8 w-8 items-center justify-center border backdrop-blur-sm transition hover:brightness-115 focus-visible:outline-2"
+            style={{
+              backgroundColor: activeTheme.hudBg,
+              borderColor: reducedMotion ? activeTheme.hudAccent : activeTheme.hudBorder,
+              color: reducedMotion ? activeTheme.hudAccent : activeTheme.hudMuted,
+            }}
+          >
+            <ZapOff className="h-3.5 w-3.5" />
+          </button>
+
+          <button
+            type="button"
             onClick={toggleMute}
             aria-label={muted ? 'Unmute typewriter audio' : 'Mute typewriter audio'}
             aria-pressed={muted}
             title={muted ? 'Unmute audio' : 'Mute audio'}
-            className="inline-flex h-8 w-8 items-center justify-center border backdrop-blur-sm transition hover:brightness-115"
+            className="inline-flex h-8 w-8 items-center justify-center border backdrop-blur-sm transition hover:brightness-115 focus-visible:outline-2"
             style={{
               backgroundColor: activeTheme.hudBg,
               borderColor: activeTheme.hudBorder,
@@ -714,7 +784,8 @@ export default function TypoWorkspace() {
             <button
               type="button"
               onClick={handleSwitchDesk}
-              className="inline-flex h-8 items-center gap-1.5 border px-3 font-mono text-[11px] uppercase tracking-[0.16em] backdrop-blur-sm transition hover:brightness-115"
+              aria-label="Switch Desk"
+              className="inline-flex h-8 items-center gap-1.5 border px-2.5 sm:px-3 font-mono text-[11px] uppercase tracking-[0.16em] backdrop-blur-sm transition hover:brightness-115 focus-visible:outline-2"
               style={{
                 backgroundColor: activeTheme.hudBg,
                 borderColor: activeTheme.hudBorder,
@@ -722,7 +793,7 @@ export default function TypoWorkspace() {
               }}
             >
               <LogOut className="h-3.5 w-3.5" style={{ color: activeTheme.hudAccent }} />
-              Switch Desk
+              <span className="hidden sm:inline">Switch Desk</span>
             </button>
           )}
         </div>
@@ -823,13 +894,14 @@ export default function TypoWorkspace() {
       {/* Hybrid Synchronized Rich Typewriter Editor */}
       {activeProfile && phase === 'typing' && (
         <TypewriterEditor
-          key={activeDocId ?? 'new-sheet'}
+          key={editorSessionKey}
           initialContent={activeContent}
           fileNumber={activeFileNumber}
           paperRect={paperRect}
           saveStatus={saveStatus}
           storageMode={storageMode}
           theme={activeTheme}
+          reducedMotion={reducedMotion}
           audio={audio}
           onContentChange={handleContentChange}
           onCloseRequest={() => void handleCloseActiveDocument()}

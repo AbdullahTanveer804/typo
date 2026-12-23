@@ -260,7 +260,12 @@ function buildChippedMug(): THREE.Group {
   return mug;
 }
 
-export function buildWW2Room(): RoomRig {
+export interface RoomBuildOptions {
+  shadowMapSize?: number;
+}
+
+export function buildWW2Room(options: RoomBuildOptions = {}): RoomRig {
+  const shadowMapSize = options.shadowMapSize ?? 1024;
   const group = new THREE.Group();
   group.name = 'wwii-room';
 
@@ -497,6 +502,12 @@ export function buildWW2Room(): RoomRig {
     sheet.receiveShadow = true;
     blankStackGroup.add(sheet);
   }
+  const blankHitbox = new THREE.Mesh(
+    new THREE.BoxGeometry(0.36, 0.14, 0.44),
+    new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false }),
+  );
+  blankHitbox.position.y = 0.06;
+  blankStackGroup.add(blankHitbox);
   tagInteractive(blankStackGroup, 'blank-stack');
 
   // --- Right: Filed dossiers tray + dynamic paper stack ---
@@ -537,13 +548,6 @@ export function buildWW2Room(): RoomRig {
   backLip.position.set(0, 0.025, -0.174);
   filedStackGroup.add(backLip);
 
-  const filedHighlightMat = new THREE.MeshStandardMaterial({
-    color: 0xc8a464,
-    roughness: 0.85,
-    metalness: 0.04,
-    emissive: new THREE.Color(0xdcb466),
-    emissiveIntensity: 0,
-  });
   const dynamicFilesContainer = new THREE.Group();
   filedStackGroup.add(dynamicFilesContainer);
 
@@ -851,7 +855,7 @@ export function buildWW2Room(): RoomRig {
   const spotLight = new THREE.SpotLight(0xffcb80, 14, 10, Math.PI * 0.36, 0.58, 1.35);
   spotLight.position.set(0, -cordLen - 0.09, 0);
   spotLight.castShadow = true;
-  spotLight.shadow.mapSize.set(1024, 1024);
+  spotLight.shadow.mapSize.set(shadowMapSize, shadowMapSize);
   spotLight.shadow.bias = -0.0004;
   spotLight.shadow.normalBias = 0.02;
   spotLight.shadow.radius = 2.5;

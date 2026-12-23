@@ -41,6 +41,7 @@ interface TypewriterRoomProps {
   cameraMode: CameraMode;
   documents: DocumentRecord[];
   theme: ThemeConfig;
+  reducedMotion?: boolean;
   onHoverHit?: (hit: HoverHit) => void;
   onSelectHit?: (hit: Exclude<HoverHit, null>) => void;
   onPaperRectChange?: (rect: PaperScreenRect | null) => void;
@@ -48,7 +49,7 @@ interface TypewriterRoomProps {
 
 const TypewriterRoom = forwardRef<TypewriterRoomHandle, TypewriterRoomProps>(
   function TypewriterRoom(
-    { cameraMode, documents, theme, onHoverHit, onSelectHit, onPaperRectChange },
+    { cameraMode, documents, theme, reducedMotion = false, onHoverHit, onSelectHit, onPaperRectChange },
     ref,
   ) {
     const containerRef = useRef<HTMLDivElement | null>(null);
@@ -116,8 +117,12 @@ const TypewriterRoom = forwardRef<TypewriterRoomHandle, TypewriterRoomProps>(
       getPaperScreenRect: () => managerRef.current?.getPaperScreenRect() ?? null,
     }));
 
+    useEffect(() => {
+      managerRef.current?.setReducedMotion(reducedMotion);
+    }, [reducedMotion]);
+
     return (
-      <div className="fixed inset-0 h-screen w-screen overflow-hidden bg-[#0c0a08]">
+      <div className="fixed inset-0 h-[100dvh] w-screen overflow-hidden bg-[#0c0a08]">
         <div
           ref={containerRef}
           className="h-full w-full"

@@ -40,9 +40,10 @@ interface TypewriterEditorProps {
   initialContent: DocumentContent;
   fileNumber: number | null;
   paperRect: PaperScreenRect | null;
-  saveStatus: 'idle' | 'saving' | 'saved' | 'error';
+  saveStatus: 'idle' | 'local' | 'saving' | 'saved' | 'error';
   storageMode: StorageMode | null;
   theme: ThemeConfig;
+  reducedMotion?: boolean;
   audio: TypewriterAudioEngine;
   onContentChange: (content: DocumentContent) => void;
   onCloseRequest: () => void;
@@ -274,6 +275,7 @@ export default function TypewriterEditor({
   saveStatus,
   storageMode,
   theme,
+  reducedMotion = false,
   audio,
   onContentChange,
   onCloseRequest,
@@ -294,6 +296,40 @@ export default function TypewriterEditor({
   const [exporting, setExporting] = useState(false);
   const [photoError, setPhotoError] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
+  const [vvBounds, setVvBounds] = useState<{ height: number; width: number; offsetTop: number } | null>(null);
+
+  // Track visualViewport so iOS Safari / Android Chrome virtual keyboards never clip the active line or toolbar
+  useEffect(() => {
+    const vv = window.visualViewport;
+    const syncViewport = () => {
+      if (vv) {
+        setVvBounds({
+          height: vv.height,
+          width: vv.width,
+          offsetTop: vv.offsetTop,
+        });
+      } else {
+        setVvBounds({
+          height: window.innerHeight,
+          width: window.innerWidth,
+          offsetTop: 0,
+        });
+      }
+    };
+    syncViewport();
+    if (vv) {
+      vv.addEventListener('resize', syncViewport);
+      vv.addEventListener('scroll', syncViewport);
+    }
+    window.addEventListener('resize', syncViewport);
+    return () => {
+      if (vv) {
+        vv.removeEventListener('resize', syncViewport);
+        vv.removeEventListener('scroll', syncViewport);
+      }
+      window.removeEventListener('resize', syncViewport);
+    };
+  }, []);
 
   const paperSurfaceRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -645,13 +681,16 @@ export default function TypewriterEditor({
   const activeBlock = content.blocks.find((b) => b.id === activeBlockId);
 
   const sheetStyle = useMemo(() => {
-    const vw = typeof window !== 'undefined' ? window.innerWidth : 1280;
-    const vh = typeof window !== 'undefined' ? window.innerHeight : 720;
-    const targetW = Math.min(
-      720,
-      Math.max(320, paperRect ? Math.max(paperRect.width, vw * 0.56) : vw * 0.56),
-    );
-    const maxH = Math.max(360, vh - 148);
+    const vw = vvBounds?.width ?? (typeof window !== 'undefined' ? window.innerWidth : 1280);
+    const vh = vvBounds?.height ?? (typeof window !== 'undefined' ? window.innerHeight : 720);
+    const offsetTop = vvBounds?.offsetTop ?? 0;
+    const isNarrow = vw < 640;
+    const targetW = isNarrow
+      ? Math.max(296, vw - 16)
+      : Math.min(720, Math.max(320, paperRect ? Math.max(paperRect.width, vw * 0.56) : vw * 0.56));
+    const topChrome = isNarrow ? 56 : 58;
+    const bottomClearance = isNarrow ? 12 : 90;
+    const maxH = Math.max(220, vh - topChrome - bottomClearance);
     const targetH = Math.min(
       maxH,
       paperRect ? Math.max(paperRect.height, vh * 0.72) : vh * 0.72,
@@ -659,26 +698,29 @@ export default function TypewriterEditor({
     return {
       width: `${Math.round(targetW)}px`,
       height: `${Math.round(targetH)}px`,
-      top: `${Math.max(58, Math.round((vh - targetH) / 2 - 22))}px`,
+      top: `${Math.round(offsetTop + Math.max(topChrome, (vh - targetH) / 2 - (isNarrow ? 0 : 18)))}px`,
       background: `radial-gradient(ellipse at 50% 42%, ${theme.paperBgCenter} 0%, ${theme.paperBgMid} 68%, ${theme.paperBgEdge} 100%)`,
       borderColor: theme.paperBorder,
+      transition: reducedMotion ? 'none' : undefined,
       '--typo-highlight-bg': theme.highlightBg,
     } as React.CSSProperties;
-  }, [paperRect, theme]);
+  }, [paperRect, reducedMotion, theme, vvBounds]);
 
   const isEmpty = isDocumentEmpty(content);
   const syncLabel =
     saveStatus === 'saving'
-      ? 'Drafting…'
+      ? 'Saving…'
       : saveStatus === 'saved'
         ? storageMode === 'cloud'
           ? 'Saved to Cloud'
           : 'Saved Locally'
-        : saveStatus === 'error'
-          ? 'Sync Error'
-          : isEmpty
-            ? 'Blank Sheet'
-            : 'Drafting…';
+        : saveStatus === 'local'
+          ? 'Draft · Local'
+          : saveStatus === 'error'
+            ? 'Sync Error'
+            : isEmpty
+              ? 'Blank Sheet'
+              : 'Draft · Local';
 
   return (
     <div className="typo-editor-root pointer-events-none fixed inset-0 z-30 flex flex-col items-center">
@@ -890,7 +932,7 @@ export default function TypewriterEditor({
         <div
           ref={scrollContainerRef}
           onScroll={handleScroll}
-          className="relative z-15 flex-1 overflow-y-auto px-8 pb-20 pt-5 sm:px-12"
+          className="relative z-15 flex-1 overflow-y-auto overscroll-contain px-5 pb-20 pt-4 sm:px-12 sm:pt-5"
         >
           <div
             className="no-print pointer-events-none fixed left-6 top-0 hidden h-full w-px sm:block"

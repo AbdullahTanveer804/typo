@@ -3,6 +3,7 @@ import { getSessionFromCookies } from '@/lib/auth/session';
 import { getStorage, type DocumentStatus } from '@/lib/storage';
 
 const VALID_STATUSES = new Set<DocumentStatus>(['draft', 'filed', 'archived']);
+const MAX_CONTENT_JSON_BYTES = 4.5 * 1024 * 1024; // 4.5 MB safety cap
 
 interface CreateDocumentBody {
   title?: unknown;
@@ -56,6 +57,12 @@ export async function POST(request: Request) {
     !Array.isArray(body.content_json)
       ? (body.content_json as Record<string, unknown>)
       : {};
+  if (Buffer.byteLength(JSON.stringify(contentJson), 'utf8') > MAX_CONTENT_JSON_BYTES) {
+    return NextResponse.json(
+      { error: 'Document payload is too large.' },
+      { status: 413 },
+    );
+  }
   const pageCount =
     typeof body.page_count === 'number' && Number.isFinite(body.page_count)
       ? Math.max(1, Math.min(500, Math.floor(body.page_count)))
